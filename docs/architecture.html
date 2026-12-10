@@ -1,0 +1,956 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>sap.nvim Architecture &amp; Design</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    color: var(--foreground);
+    line-height: 1.55;
+    font-size: 13.5px;
+  }
+
+  .wrap {
+    width: 100%;
+    max-width: 712px;
+    margin: 0 auto;
+  }
+
+  /* Header strip */
+  .hero {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+  .hero-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .logo-badge {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius, 8px);
+    background: var(--accent-surface, rgba(16,185,129,0.14));
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono, monospace);
+    font-weight: 700;
+    font-size: 14px;
+    color: var(--success, #10b981);
+    flex-shrink: 0;
+  }
+  .hero-title {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .hero-sub {
+    margin: 1px 0 0;
+    font-size: 12px;
+    color: var(--muted-foreground);
+  }
+  .pill-row {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .pill {
+    font-size: 11px;
+    font-family: var(--font-mono, monospace);
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--secondary-foreground);
+  }
+  .pill.green {
+    color: var(--success, #10b981);
+    border-color: var(--success, #10b981);
+    background: transparent;
+  }
+
+  /* Tabs */
+  .tabs {
+    display: flex;
+    gap: 5px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .tab-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted-foreground);
+    font-family: inherit;
+    font-size: 11.8px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: var(--radius, 8px);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }
+  .tab-btn:hover {
+    color: var(--foreground);
+    background: var(--secondary);
+  }
+  .tab-btn.active {
+    background: var(--card);
+    color: var(--foreground);
+    border-color: var(--border);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+  }
+
+  .panel { display: none; }
+  .panel.active { display: block; }
+
+  /* Cards */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+    margin-bottom: 12px;
+  }
+  .card-title {
+    margin: 0 0 8px;
+    font-size: 13.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .card-desc {
+    margin: 0 0 12px;
+    font-size: 12.5px;
+    color: var(--muted-foreground);
+  }
+
+  /* Grid */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 560px) {
+    .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  }
+
+  .mini-box {
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 11px 12px;
+  }
+  .mini-box h4 {
+    margin: 0 0 4px;
+    font-size: 12px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .mini-box p {
+    margin: 0;
+    font-size: 11.8px;
+    color: var(--muted-foreground);
+  }
+
+  /* SVG containers */
+  .svg-box {
+    width: 100%;
+    overflow-x: auto;
+  }
+  .svg-box svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  /* Code / Mockup */
+  .code-block {
+    background: var(--code-background);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 10px 11px;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10.8px;
+    line-height: 1.55;
+    overflow-x: auto;
+    white-space: pre;
+    margin: 0;
+  }
+
+  /* Neovim UI Mockup */
+  .nvim-win {
+    background: var(--code-background);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    overflow: hidden;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 12px;
+  }
+  .nvim-prompt {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--secondary);
+  }
+  .nvim-prompt-input {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .nvim-prompt-meta {
+    font-size: 11px;
+    color: var(--muted-foreground);
+  }
+  .nvim-lines {
+    padding: 8px 0;
+  }
+  .nvim-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 12px;
+    line-height: 1.65;
+  }
+  .nvim-line.cursor {
+    background: var(--accent-surface, rgba(120,120,120,0.14));
+  }
+  .nvim-line .left {
+    display: flex;
+    align-items: center;
+    white-space: pre;
+  }
+  .nvim-line .right {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    margin-left: 8px;
+  }
+  .nvim-status {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--secondary);
+    font-size: 11px;
+  }
+
+  /* Semantic text colors */
+  .c-muted { color: var(--muted-foreground); }
+  .c-dir { color: var(--info, #3b82f6); font-weight: 600; }
+  .c-create { color: var(--success, #10b981); }
+  .c-rename { color: var(--warning, #f59e0b); }
+  .c-delete { color: var(--destructive, #ef4444); text-decoration: line-through; }
+  .c-copy { color: var(--chart-2, #06b6d4); }
+  .c-match {
+    color: var(--primary);
+    font-weight: 700;
+    text-decoration: underline;
+  }
+  .c-conceal {
+    display: inline-block;
+    font-size: 10px;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: var(--secondary);
+    color: var(--muted-foreground);
+    border: 1px dashed var(--border);
+    margin-right: 4px;
+  }
+  .dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+
+  /* Table */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  th, td {
+    text-align: left;
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: none; }
+  code {
+    font-family: var(--font-mono, monospace);
+    font-size: 11.5px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--code-background);
+  }
+
+  /* Toggle switch inside UI mock */
+  .mock-toggle {
+    display: inline-flex;
+    gap: 4px;
+    font-size: 11px;
+  }
+  .mock-toggle button {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--muted-foreground);
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .mock-toggle button.on {
+    background: var(--primary);
+    color: var(--primary-foreground);
+    border-color: var(--primary);
+  }
+
+  .callout {
+    border-radius: var(--radius, 8px);
+    padding: 10px 12px;
+    font-size: 12px;
+    border: 1px solid var(--border);
+    background: var(--warning-surface, rgba(245,158,11,0.1));
+    margin-top: 10px;
+  }
+  .callout strong { color: var(--warning, #f59e0b); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div class="hero-left">
+      <div class="logo-badge">sap</div>
+      <div>
+        <h1 class="hero-title">sap.nvim Architecture Design</h1>
+        <p class="hero-sub">oil.nvim のバッファ直接編集 × 階層ツリー × snacks 級高速ライブ検索 × 3層ステータス色分け</p>
+      </div>
+    </div>
+    <div class="pill-row">
+      <span class="pill green">Phase 1: fd + LuaJIT</span>
+      <span class="pill">Phase 2: Rust Backend Ready</span>
+      <span class="pill">Neovim 0.11+</span>
+    </div>
+  </div>
+
+  <div class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="arch" role="tab">1. アーキテクチャ</button>
+    <button class="tab-btn" data-tab="ui" role="tab">2. UI &amp; 色分け</button>
+    <button class="tab-btn" data-tab="seq-edit" role="tab">3. 編集シーケンス</button>
+    <button class="tab-btn" data-tab="seq-search" role="tab">4. 検索シーケンス</button>
+    <button class="tab-btn" data-tab="plan" role="tab">5. 合意ポイント</button>
+  </div>
+
+  <!-- TAB 1: ARCHITECTURE -->
+  <section id="tab-arch" class="panel active">
+    <div class="card">
+      <div class="card-title">
+        <span>システム全体アーキテクチャ（レイヤー構成 &amp; バックエンド差し替え境界）</span>
+        <span class="pill">疎結合 5 層設計</span>
+      </div>
+      <p class="card-desc">UI・編集差分エンジン・検索バックエンドを明確に分離し、Phase 2 で検索エンジンを Rust（frizbee / nucleo）へ無痛移行できる構造にします。</p>
+      <div class="svg-box">
+        <svg viewBox="0 0 680 390" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)"/>
+            </marker>
+            <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-1, #3b82f6)"/>
+            </marker>
+            <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--success, #10b981)"/>
+            </marker>
+          </defs>
+
+          <!-- Layer 1: UI Layer -->
+          <rect x="8" y="8" width="664" height="72" rx="8" fill="var(--secondary)" stroke="var(--border)" stroke-width="1"/>
+          <text x="20" y="26" font-size="10.5" font-weight="700" fill="var(--muted-foreground)" font-family="var(--font-mono, monospace)">UI LAYER (Neovim Windows &amp; Buffers)</text>
+
+          <rect x="20" y="34" width="215" height="36" rx="6" fill="var(--card)" stroke="var(--chart-1, #3b82f6)" stroke-width="1.3"/>
+          <text x="127" y="50" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--foreground)">Tree Buffer (Editable)</text>
+          <text x="127" y="63" text-anchor="middle" font-size="9.5" fill="var(--muted-foreground)">Conceal ID + inline virt_text</text>
+
+          <rect x="248" y="34" width="196" height="36" rx="6" fill="var(--card)" stroke="var(--chart-2, #06b6d4)" stroke-width="1.3"/>
+          <text x="346" y="50" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--foreground)">Search Prompt Window</text>
+          <text x="346" y="63" text-anchor="middle" font-size="9.5" fill="var(--muted-foreground)">Live Fuzzy Input (fzf syntax)</text>
+
+          <rect x="457" y="34" width="203" height="36" rx="6" fill="var(--card)" stroke="var(--warning, #f59e0b)" stroke-width="1.3"/>
+          <text x="558" y="50" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--foreground)">Confirm Float / Status</text>
+          <text x="558" y="63" text-anchor="middle" font-size="9.5" fill="var(--muted-foreground)">Diff Preview &amp; Safety Prompt</text>
+
+          <!-- Arrows Layer 1 -> 2 -->
+          <line x1="127" y1="70" x2="127" y2="104" stroke="var(--muted-foreground)" stroke-width="1.2" marker-end="url(#arr)" marker-start="url(#arr)"/>
+          <line x1="346" y1="70" x2="346" y2="104" stroke="var(--chart-1, #3b82f6)" stroke-width="1.2" marker-end="url(#arr-p)"/>
+          <line x1="558" y1="70" x2="558" y2="104" stroke="var(--muted-foreground)" stroke-width="1.2" marker-start="url(#arr)"/>
+
+          <!-- Layer 2: Core Engines -->
+          <rect x="8" y="106" width="664" height="84" rx="8" fill="var(--secondary)" stroke="var(--border)" stroke-width="1"/>
+          <text x="20" y="124" font-size="10.5" font-weight="700" fill="var(--muted-foreground)" font-family="var(--font-mono, monospace)">CORE ENGINE LAYER (Pure Lua / State &amp; Diff)</text>
+
+          <rect x="20" y="132" width="198" height="48" rx="6" fill="var(--card)" stroke="var(--border)"/>
+          <text x="119" y="149" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--foreground)">Buffer Parser &amp; Diff</text>
+          <text x="119" y="162" text-anchor="middle" font-size="9.5" fill="var(--muted-foreground)">ID追跡 + インデント階層解析</text>
+          <text x="119" y="173" text-anchor="middle" font-size="9" fill="var(--success, #10b981)">visible_ids 保護 (非表示削除防止)</text>
+
+          <rect x="230" y="132" width="220" height="48" rx="6" fill="var(--card)" stroke="var(--border)"/>
+          <text x="340" y="149" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--foreground)">Central State &amp; Tree Store</text>
+          <text x="340" y="162" text-anchor="middle" font-size="9.5" fill="var(--muted-foreground)">Node Trie / 展開状態 / Snapshot</text>
+          <text x="340" y="173" text-anchor="middle" font-size="9" fill="var(--chart-1, #3b82f6)">3層ハイライト合成 (Pending/Git/Buf)</text>
+
+          <rect x="462" y="132" width="198" height="48" rx="6" fill="var(--card)" stroke="var(--border)"/>
+          <text x="561" y="149" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--foreground)">FS Executor &amp; LSP Hook</text>
+          <text x="561" y="162" text-anchor="middle" font-size="9.5" fill="var(--muted-foreground)">サイクル解決・トポロジカル実行</text>
+          <text x="561" y="173" text-anchor="middle" font-size="9" fill="var(--warning, #f59e0b)">willRenameFiles / Trash対応</text>
+
+          <!-- Horizontal arrows inside Layer 2 -->
+          <line x1="218" y1="156" x2="228" y2="156" stroke="var(--muted-foreground)" stroke-width="1.2" marker-end="url(#arr)"/>
+          <line x1="450" y1="156" x2="460" y2="156" stroke="var(--muted-foreground)" stroke-width="1.2" marker-end="url(#arr)"/>
+
+          <!-- Arrows Layer 2 -> 3 (drawn before boundary badge so badge sits cleanly on top) -->
+          <line x1="120" y1="180" x2="120" y2="226" stroke="var(--muted-foreground)" stroke-width="1.2" marker-end="url(#arr)"/>
+          <line x1="340" y1="180" x2="340" y2="226" stroke="var(--success, #10b981)" stroke-width="1.2" marker-end="url(#arr-g)"/>
+          <line x1="561" y1="180" x2="561" y2="226" stroke="var(--muted-foreground)" stroke-width="1.2" marker-end="url(#arr)"/>
+
+          <!-- Layer 3: Pluggable Backend Boundary -->
+          <line x1="8" y1="205" x2="672" y2="205" stroke="var(--success, #10b981)" stroke-width="1.2" stroke-dasharray="5 4"/>
+          <rect x="205" y="196" width="270" height="18" rx="9" fill="var(--card)" stroke="var(--success, #10b981)" stroke-width="1"/>
+          <text x="340" y="208" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--success, #10b981)" font-family="var(--font-mono, monospace)">Pluggable Search &amp; IO Interface</text>
+
+          <!-- Layer 3: Backends -->
+          <!-- Left: Tree Scanner & Watcher -->
+          <rect x="8" y="228" width="208" height="150" rx="8" fill="var(--secondary)" stroke="var(--border)"/>
+          <text x="20" y="246" font-size="10.5" font-weight="700" fill="var(--foreground)">FS &amp; Watcher (libuv)</text>
+          <rect x="18" y="256" width="188" height="34" rx="5" fill="var(--card)" stroke="var(--border)"/>
+          <text x="112" y="271" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--foreground)">vim.uv.fs_scandir</text>
+          <text x="112" y="283" text-anchor="middle" font-size="9" fill="var(--muted-foreground)">展開ディレクトリのみ遅延読込</text>
+          <rect x="18" y="296" width="188" height="34" rx="5" fill="var(--card)" stroke="var(--border)"/>
+          <text x="112" y="311" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--foreground)">vim.uv.fs_event</text>
+          <text x="112" y="323" text-anchor="middle" font-size="9" fill="var(--muted-foreground)">macOS/Linux両対応 展開毎watch</text>
+          <rect x="18" y="336" width="188" height="32" rx="5" fill="var(--card)" stroke="var(--border)"/>
+          <text x="112" y="356" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">Debounce + 自動リフレッシュ</text>
+
+          <!-- Center: Search Backend (Phase 1 & Phase 2) -->
+          <rect x="226" y="228" width="234" height="150" rx="8" fill="var(--secondary)" stroke="var(--success, #10b981)" stroke-width="1.2"/>
+          <text x="238" y="246" font-size="10.5" font-weight="700" fill="var(--success, #10b981)">Search Backend (差し替え可能)</text>
+
+          <rect x="236" y="256" width="214" height="58" rx="5" fill="var(--card)" stroke="var(--success, #10b981)"/>
+          <text x="245" y="271" font-size="10.5" font-weight="700" fill="var(--foreground)">Phase 1: LuaJIT Backend (今回)</text>
+          <text x="245" y="285" font-size="9.5" fill="var(--muted-foreground)">• 列挙: fd (fallback: rg / find / uv)</text>
+          <text x="245" y="298" font-size="9.5" fill="var(--muted-foreground)">• 照合: string.byte + 8ms分割実行</text>
+          <text x="245" y="309" font-size="9" fill="var(--success, #10b981)">• スコア: filename_bonus + 境界ボーナス</text>
+
+          <rect x="236" y="320" width="214" height="48" rx="5" fill="var(--card)" stroke="var(--border)" stroke-dasharray="4 3"/>
+          <text x="245" y="335" font-size="10.5" font-weight="700" fill="var(--muted-foreground)">Phase 2: Rust Backend (将来)</text>
+          <text x="245" y="349" font-size="9.5" fill="var(--muted-foreground)">• ignore + frizbee/nucleo (SIMD並列)</text>
+          <text x="245" y="361" font-size="9" fill="var(--muted-foreground)">• FFI / RPC で上位N件のみ返却</text>
+
+          <!-- Right: Status Providers -->
+          <rect x="470" y="228" width="202" height="150" rx="8" fill="var(--secondary)" stroke="var(--border)"/>
+          <text x="482" y="246" font-size="10.5" font-weight="700" fill="var(--foreground)">Status Providers (非同期)</text>
+          <rect x="480" y="256" width="182" height="36" rx="5" fill="var(--card)" stroke="var(--border)"/>
+          <text x="571" y="271" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--foreground)">Git Status (vim.system)</text>
+          <text x="571" y="284" text-anchor="middle" font-size="9" fill="var(--muted-foreground)">porcelain -z + 親フォルダへ伝播</text>
+          <rect x="480" y="298" width="182" height="34" rx="5" fill="var(--card)" stroke="var(--border)"/>
+          <text x="571" y="313" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--foreground)">Neovim Buffer State</text>
+          <text x="571" y="325" text-anchor="middle" font-size="9" fill="var(--muted-foreground)">&amp;modified 未保存ファイル検知</text>
+          <rect x="480" y="338" width="182" height="30" rx="5" fill="var(--card)" stroke="var(--border)"/>
+          <text x="571" y="357" text-anchor="middle" font-size="9.5" fill="var(--muted-foreground)">(拡張) LSP Diagnostics バッジ</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>ディレクトリ構成（<code>lua/sap/</code>）</span></div>
+      <div class="grid-2">
+        <pre class="code-block">sap.nvim/
+├─ plugin/sap.lua     # :Sap コマンド
+└─ lua/sap/
+   ├─ init.lua        # setup/open/toggle
+   ├─ config.lua      # 設定・検証
+   ├─ state.lua       # 状態ストア
+   ├─ tree/
+   │  ├─ node.lua     # Node・パス索引
+   │  ├─ scanner.lua  # uv.fs_scandir
+   │  └─ watcher.lua  # uv.fs_event
+   └─ buffer/
+      ├─ render.lua   # Conceal+virt_text
+      ├─ parser.lua   # 行→ツリー解析
+      └─ diff.lua     # Snapshot差分算出</pre>
+        <pre class="code-block">   ├─ fs/
+   │  ├─ executor.lua # サイクル解決実行
+   │  ├─ confirm.lua  # 確認フロートUI
+   │  └─ lsp.lua      # willRename連携
+   ├─ search/
+   │  ├─ init.lua     # Backend抽象IF
+   │  ├─ backend_lua  # fd + LuaJIT
+   │  ├─ matcher.lua  # fzf構文・照合
+   │  ├─ score.lua    # 境界/名ボーナス
+   │  └─ prompt.lua   # 検索プロンプト
+   ├─ status/
+   │  ├─ git.lua      # 非同期git+伝播
+   │  └─ highlights   # 3層ハイライト
+   └─ ui/window.lua   # Sidebar/Float</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: UI MOCKUP & COLORS -->
+  <section id="tab-ui" class="panel">
+    <div class="card">
+      <div class="card-title">
+        <span>インタラクティブ UI モック（Conceal ID の仕組みを確認できます）</span>
+        <div class="mock-toggle">
+          <button id="btn-visual" class="on" type="button">通常表示 (Conceal ON)</button>
+          <button id="btn-raw" type="button">内部バッファ実体 (Raw)</button>
+        </div>
+      </div>
+      <p class="card-desc">視覚上は <code>snacks.explorer</code> のような美しいツリー＋検索バーですが、実体は普通の Neovim バッファ。<code>dd</code>/<code>yy</code>/<code>p</code>/<code>cw</code>/<code>&gt;&gt;</code> で自由に編集し <code>:w</code> で確定します。</p>
+
+      <div class="nvim-win">
+        <div class="nvim-prompt">
+          <div class="nvim-prompt-input">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--info, #3b82f6)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+            <span>lua mat</span><span style="border-right:2px solid var(--primary);height:13px;display:inline-block;"></span>
+          </div>
+          <div class="nvim-prompt-meta">6 / 1,420 files · 1.4ms (fd+LuaJIT)</div>
+        </div>
+
+        <div class="nvim-lines" id="mock-lines">
+          <!-- Populated by JS -->
+        </div>
+
+        <div class="nvim-status">
+          <span><strong>SAP</strong> [EDIT] · <span class="c-create">+1</span> <span class="c-rename">~2</span> <span class="c-delete">-1</span> <span class="c-muted">(:w で反映 / u で取消)</span></span>
+          <span class="c-muted">git:main · / 検索 · ? ヘルプ</span>
+        </div>
+      </div>
+
+      <div class="callout">
+        <strong>なぜツリー罫線とアイコンを <code>inline virt_text</code> にするのか？</strong><br/>
+        罫線 (<code>├─ </code>) やアイコンを実テキストに含めると、<code>cw</code> や <code>0</code>、インデント変更 (<code>&gt;&gt;</code>/<code>&lt;&lt;</code>) で罫線が壊れます。実テキストを <code>&lt;indent&gt;&lt;concealed /ID &gt;&lt;name&gt;</code> だけにすることで、標準 Vim モーションがそのまま気持ちよく動作します。
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>3 層ステータス色分け仕様（優先度順）</span></div>
+      <div class="grid-3">
+        <div class="mini-box">
+          <h4><span class="dot" style="background:var(--success,#10b981)"></span>Layer 1: 保留中編集</h4>
+          <p><code>:w</code> 前の差分をリアルタイム色付け（50ms debounce）。<br/>
+          <span class="c-create">緑</span>=新規 / <span class="c-rename">黄</span>=改名・移動 / <span class="c-copy">水</span>=コピー / <span class="c-delete">赤</span>=削除</p>
+        </div>
+        <div class="mini-box">
+          <h4><span class="dot" style="background:var(--warning,#f59e0b)"></span>Layer 2: Git ステータス</h4>
+          <p><code>git status --porcelain=v1 -z</code> を非同期取得。子ファイルの変更を<strong>親ディレクトリへ伝播</strong>し、畳んでいても変更箇所が即わかる。</p>
+        </div>
+        <div class="mini-box">
+          <h4><span class="dot" style="background:var(--info,#3b82f6)"></span>Layer 3: Buffer 状態</h4>
+          <p>Neovim で開いて未保存（<code>&amp;modified</code>）のファイルに <code>●</code> バッジを表示。<code>BufModifiedSet</code> で即追従。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: SEQUENCE EDIT -->
+  <section id="tab-seq-edit" class="panel">
+    <div class="card">
+      <div class="card-title">
+        <span>シーケンス図 1: バッファ編集 → リアルタイム色付け → <code>:w</code> 安全コミット</span>
+        <span class="pill">Oil 式 + ツリー階層</span>
+      </div>
+      <p class="card-desc">編集中のライブ差分プレビューから、<code>:w</code> での確認・サイクル解決・LSP リネーム通知までの一連のフロー。</p>
+      <div class="svg-box">
+        <svg viewBox="0 0 680 435" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="sa" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--foreground)"/>
+            </marker>
+            <marker id="sa-m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)"/>
+            </marker>
+            <marker id="sa-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--success, #10b981)"/>
+            </marker>
+          </defs>
+
+          <!-- Lifelines headers -->
+          <g font-size="11" font-weight="700" text-anchor="middle" fill="var(--foreground)">
+            <rect x="10" y="8" width="90" height="30" rx="6" fill="var(--secondary)" stroke="var(--border)"/>
+            <text x="55" y="27">User / Vim</text>
+
+            <rect x="122" y="8" width="110" height="30" rx="6" fill="var(--secondary)" stroke="var(--chart-1, #3b82f6)"/>
+            <text x="177" y="27">Tree Buffer</text>
+
+            <rect x="254" y="8" width="120" height="30" rx="6" fill="var(--secondary)" stroke="var(--chart-3, #8b5cf6)"/>
+            <text x="314" y="27">Parser / Diff</text>
+
+            <rect x="396" y="8" width="126" height="30" rx="6" fill="var(--secondary)" stroke="var(--warning, #f59e0b)"/>
+            <text x="459" y="27">Confirm / Exec</text>
+
+            <rect x="544" y="8" width="126" height="30" rx="6" fill="var(--secondary)" stroke="var(--success, #10b981)"/>
+            <text x="607" y="27">FS / LSP / Git</text>
+          </g>
+
+          <!-- Lifelines -->
+          <g stroke="var(--border)" stroke-width="1" stroke-dasharray="4 3">
+            <line x1="55" y1="38" x2="55" y2="425"/>
+            <line x1="177" y1="38" x2="177" y2="425"/>
+            <line x1="314" y1="38" x2="314" y2="425"/>
+            <line x1="459" y1="38" x2="459" y2="425"/>
+            <line x1="607" y1="38" x2="607" y2="425"/>
+          </g>
+
+          <!-- Phase A box -->
+          <rect x="14" y="50" width="652" height="106" rx="6" fill="var(--accent-surface, rgba(16,185,129,0.06))" stroke="var(--border)" stroke-dasharray="3 3"/>
+          <text x="22" y="65" font-size="10" font-weight="700" fill="var(--success, #10b981)" font-family="var(--font-mono, monospace)">PHASE A: 編集中リアルタイム差分プレビュー (50ms debounce)</text>
+
+          <!-- 1 -->
+          <line x1="55" y1="84" x2="173" y2="84" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sa)"/>
+          <text x="114" y="79" text-anchor="middle" font-size="10" fill="var(--foreground)">cw / dd / p / &gt;&gt; 編集</text>
+
+          <!-- 2 -->
+          <line x1="177" y1="106" x2="310" y2="106" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sa)"/>
+          <text x="245" y="101" text-anchor="middle" font-size="10" fill="var(--foreground)">TextChanged → parse &amp; diff</text>
+
+          <!-- 3 -->
+          <line x1="314" y1="130" x2="181" y2="130" stroke="var(--success, #10b981)" stroke-width="1.3" stroke-dasharray="4 2" marker-end="url(#sa-g)"/>
+          <text x="247" y="125" text-anchor="middle" font-size="10" fill="var(--success, #10b981)">Pending Ops (Create/Move/Rename)</text>
+          <text x="184" y="146" font-size="9.5" fill="var(--muted-foreground)">extmark で行の色変更 &amp; "← old" 表示</text>
+
+          <!-- Phase B box -->
+          <rect x="14" y="168" width="652" height="248" rx="6" fill="var(--secondary)" fill-opacity="0.45" stroke="var(--border)" stroke-dasharray="3 3"/>
+          <text x="22" y="183" font-size="10" font-weight="700" fill="var(--warning, #f59e0b)" font-family="var(--font-mono, monospace)">PHASE B: :w コミット (BufWriteCmd フック)</text>
+
+          <!-- 4 -->
+          <line x1="55" y1="202" x2="173" y2="202" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sa)"/>
+          <text x="114" y="197" text-anchor="middle" font-size="10" font-weight="700" fill="var(--foreground)">:w (保存実行)</text>
+
+          <!-- 5 -->
+          <line x1="177" y1="224" x2="310" y2="224" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sa)"/>
+          <text x="245" y="219" text-anchor="middle" font-size="10" fill="var(--foreground)">Action Plan 生成 (visible_ids 制約)</text>
+
+          <!-- 6 -->
+          <line x1="314" y1="246" x2="455" y2="246" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sa)"/>
+          <text x="385" y="241" text-anchor="middle" font-size="10" fill="var(--foreground)">サイクル解決 (tmp経由) + 順序化</text>
+
+          <!-- 7 Confirm -->
+          <line x1="459" y1="270" x2="59" y2="270" stroke="var(--muted-foreground)" stroke-width="1.2" stroke-dasharray="4 2" marker-end="url(#sa-m)"/>
+          <text x="257" y="265" text-anchor="middle" font-size="10" fill="var(--warning, #f59e0b)">Confirm Float で変更一覧を提示 → ユーザー [y] 承認</text>
+
+          <!-- 8 LSP willRename -->
+          <line x1="459" y1="296" x2="603" y2="296" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sa)"/>
+          <text x="531" y="291" text-anchor="middle" font-size="10" fill="var(--foreground)">LSP willRenameFiles</text>
+
+          <!-- 9 FS Ops -->
+          <line x1="459" y1="322" x2="603" y2="322" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sa)"/>
+          <text x="531" y="317" text-anchor="middle" font-size="10" fill="var(--foreground)">mkdir → copy → rename → trash</text>
+
+          <!-- 10 LSP didRename & Git -->
+          <line x1="459" y1="348" x2="603" y2="348" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sa)"/>
+          <text x="531" y="343" text-anchor="middle" font-size="10" fill="var(--foreground)">didRename + 開中Buf追従 + git再取得</text>
+
+          <!-- 11 Reload -->
+          <line x1="607" y1="376" x2="181" y2="376" stroke="var(--success, #10b981)" stroke-width="1.3" stroke-dasharray="4 2" marker-end="url(#sa-g)"/>
+          <text x="394" y="371" text-anchor="middle" font-size="10" fill="var(--success, #10b981)">新 Snapshot 更新 → Tree 再描画 &amp; modified=false</text>
+
+          <text x="340" y="404" text-anchor="middle" font-size="9.5" fill="var(--muted-foreground)">※ 途中で FS エラー発生時は成功済み分だけ Snapshot 反映し、失敗行にエラー診断を表示</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Diff 判定ロジック（1 行の編集から操作種別を一意に決定）</span></div>
+      <table>
+        <thead>
+          <tr><th>操作</th><th>バッファ上の変化パターン</th><th>実行処理（安全対策）</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong class="c-create">Create</strong></td><td>Conceal ID なしの新規行（末尾 <code>/</code> なら Dir、<code>a/b/c.lua</code> なら親ごと作成）</td><td><code>mkdir -p</code> + 空ファイル作成（既存衝突時はエラー警告）</td></tr>
+          <tr><td><strong class="c-rename">Rename</strong></td><td>同じ ID、同じ親インデント、ファイル名のみ変更</td><td><code>uv.fs_rename</code>（スワップ衝突時は一時名経由で 2 段階実行）</td></tr>
+          <tr><td><strong class="c-rename">Move</strong></td><td>同じ ID が別の親ディレクトリ配下へ移動（<code>dd</code>→<code>p</code> や <code>&gt;&gt;</code>/<code>&lt;&lt;</code>）</td><td><code>uv.fs_rename</code> + LSP <code>willRenameFiles</code> / バッファ名追従</td></tr>
+          <tr><td><strong class="c-copy">Copy</strong></td><td>同じ ID が 2 行以上存在（<code>yy</code>→<code>p</code>）</td><td>元の位置を保持し、新規行側へ再帰コピー</td></tr>
+          <tr><td><strong class="c-delete">Delete</strong></td><td><strong>表示中 (<code>visible_ids</code>)</strong> の ID がバッファから消失（<code>dd</code>）</td><td>OS ゴミ箱へ移動（設定で <code>rm</code> 切替可）。非表示ノードは絶対に消さない</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 4: SEQUENCE SEARCH -->
+  <section id="tab-seq-search" class="panel">
+    <div class="card">
+      <div class="card-title">
+        <span>シーケンス図 2: snacks 級ライブ検索（非同期ストリーミング + タイムスライシング）</span>
+        <span class="pill green">UI ノンブロッキング</span>
+      </div>
+      <p class="card-desc">検索開始時に <code>fd</code> で全件を非同期キャッシュし、キー入力ごとに世代番号（<code>gen</code>）で古い処理をキャンセルしつつ 8ms/frame 単位で絞り込みます。</p>
+      <div class="svg-box">
+        <svg viewBox="0 0 680 410" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="sb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--foreground)"/>
+            </marker>
+            <marker id="sb-c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-2, #06b6d4)"/>
+            </marker>
+            <marker id="sb-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--success, #10b981)"/>
+            </marker>
+          </defs>
+
+          <!-- Headers -->
+          <g font-size="11" font-weight="700" text-anchor="middle" fill="var(--foreground)">
+            <rect x="10" y="8" width="110" height="30" rx="6" fill="var(--secondary)" stroke="var(--chart-2, #06b6d4)"/>
+            <text x="65" y="27">Search Prompt</text>
+
+            <rect x="142" y="8" width="122" height="30" rx="6" fill="var(--secondary)" stroke="var(--success, #10b981)"/>
+            <text x="203" y="27">Search Backend</text>
+
+            <rect x="286" y="8" width="118" height="30" rx="6" fill="var(--secondary)" stroke="var(--border)"/>
+            <text x="345" y="27">fd (uv.spawn)</text>
+
+            <rect x="426" y="8" width="118" height="30" rx="6" fill="var(--secondary)" stroke="var(--chart-3, #8b5cf6)"/>
+            <text x="485" y="27">LuaJIT Matcher</text>
+
+            <rect x="566" y="8" width="104" height="30" rx="6" fill="var(--secondary)" stroke="var(--chart-1, #3b82f6)"/>
+            <text x="618" y="27">Tree Render</text>
+          </g>
+
+          <!-- Lifelines -->
+          <g stroke="var(--border)" stroke-width="1" stroke-dasharray="4 3">
+            <line x1="65" y1="38" x2="65" y2="400"/>
+            <line x1="203" y1="38" x2="203" y2="400"/>
+            <line x1="345" y1="38" x2="345" y2="400"/>
+            <line x1="485" y1="38" x2="485" y2="400"/>
+            <line x1="618" y1="38" x2="618" y2="400"/>
+          </g>
+
+          <!-- Step 1: Open search -->
+          <line x1="65" y1="64" x2="199" y2="64" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sb)"/>
+          <text x="132" y="59" text-anchor="middle" font-size="10" fill="var(--foreground)">/ で検索開始 (未キャッシュ時)</text>
+
+          <line x1="203" y1="86" x2="341" y2="86" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sb)"/>
+          <text x="272" y="81" text-anchor="middle" font-size="10" fill="var(--foreground)">spawn fd --color=never</text>
+
+          <line x1="345" y1="110" x2="207" y2="110" stroke="var(--success, #10b981)" stroke-width="1.3" stroke-dasharray="4 2" marker-end="url(#sb-g)"/>
+          <text x="276" y="105" text-anchor="middle" font-size="10" fill="var(--success, #10b981)">stdout チャンクを非同期キャッシュ</text>
+
+          <!-- Loop Box: Keystroke -->
+          <rect x="16" y="128" width="648" height="176" rx="6" fill="var(--accent-surface, rgba(6,182,212,0.06))" stroke="var(--chart-2, #06b6d4)" stroke-dasharray="3 3"/>
+          <text x="24" y="143" font-size="10" font-weight="700" fill="var(--chart-2, #06b6d4)" font-family="var(--font-mono, monospace)">KEYSTROKE LOOP: 文字入力ごとに gen++ (前世代のコルーチンを即中断)</text>
+
+          <line x1="65" y1="162" x2="199" y2="162" stroke="var(--chart-2, #06b6d4)" stroke-width="1.3" marker-end="url(#sb-c)"/>
+          <text x="132" y="157" text-anchor="middle" font-size="10" fill="var(--foreground)">query("lua mat", gen=5)</text>
+
+          <line x1="203" y1="186" x2="481" y2="186" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sb)"/>
+          <text x="342" y="181" text-anchor="middle" font-size="10" fill="var(--foreground)">fzf構文パース → coroutine 開始 (8ms tick budget)</text>
+
+          <!-- Self processing box on matcher -->
+          <rect x="415" y="198" width="140" height="34" rx="5" fill="var(--card)" stroke="var(--chart-3, #8b5cf6)" stroke-width="1.1"/>
+          <text x="485" y="212" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--foreground)">string.byte 高速枝刈り</text>
+          <text x="485" y="225" text-anchor="middle" font-size="9" fill="var(--muted-foreground)">+ filename_bonus 算出</text>
+
+          <line x1="485" y1="246" x2="614" y2="246" stroke="var(--success, #10b981)" stroke-width="1.3" marker-end="url(#sb-g)"/>
+          <text x="550" y="241" text-anchor="middle" font-size="10" fill="var(--success, #10b981)">Top-K 件 &amp; 一致位置</text>
+
+          <text x="618" y="268" text-anchor="middle" font-size="9.5" fill="var(--foreground)">祖先Dirを自動補完して</text>
+          <text x="618" y="280" text-anchor="middle" font-size="9.5" fill="var(--foreground)">スリムツリー再構築</text>
+          <text x="618" y="294" text-anchor="middle" font-size="9" fill="var(--warning, #f59e0b)">visible_ids を更新</text>
+
+          <!-- Step: Edit in filtered tree -->
+          <rect x="16" y="316" width="648" height="74" rx="6" fill="var(--secondary)" fill-opacity="0.6" stroke="var(--border)"/>
+          <text x="24" y="331" font-size="10" font-weight="700" fill="var(--foreground)" font-family="var(--font-mono, monospace)">FILTERED TREE EDITING (sap.nvim 独自体験)</text>
+
+          <line x1="65" y1="352" x2="614" y2="352" stroke="var(--foreground)" stroke-width="1.3" marker-end="url(#sb)"/>
+          <text x="340" y="347" text-anchor="middle" font-size="10" fill="var(--foreground)">&lt;Esc&gt; / &lt;Tab&gt; でツリーへフォーカス移動 → 絞り込み結果をそのまま Oil 編集 &amp; :w</text>
+          <text x="340" y="376" text-anchor="middle" font-size="9.5" fill="var(--muted-foreground)">※ 検索キャッシュは FS Watcher が変更を検知したときだけ無効化 → 2回目以降の検索は fd 起動ゼロで即応答</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Phase 1 LuaJIT マッチャの高速化テクニック &amp; クエリ構文</span></div>
+      <div class="grid-2">
+        <div class="mini-box">
+          <h4>LuaJIT 最適化ポイント</h4>
+          <p>• ホットループ内は <code>string.byte</code> のみ（文字列生成ゼロ）<br/>
+          • まず小文字化した部分列スキャンで不一致を即棄却<br/>
+          • 前回の検索結果からの<strong>増分絞り込み</strong>（文字追加時は前回のヒット集合だけ再走査）<br/>
+          • 1フレーム <code>8ms</code> 超過で <code>vim.schedule</code> に譲り UI 快適性を維持</p>
+        </div>
+        <div class="mini-box">
+          <h4>対応する fzf 風クエリ構文</h4>
+          <p>• <code>foo bar</code> : スペース区切り AND 検索<br/>
+          • <code>'exact</code> : 完全部分一致<br/>
+          • <code>^src/</code> / <code>.lua$</code> : 前方 / 後方一致<br/>
+          • <code>!test</code> : 除外（NOT）<br/>
+          • <code>smartcase</code> : 大文字が含まれる場合のみ区別</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: DESIGN DECISIONS -->
+  <section id="tab-plan" class="panel">
+    <div class="card">
+      <div class="card-title">
+        <span>設計上の重要ポイント（実装前に合意したい 5 項目）</span>
+        <span class="pill">確認事項</span>
+      </div>
+      <table>
+        <thead>
+          <tr><th style="width:24%">項目</th><th style="width:48%">提案するデフォルト設計</th><th style="width:28%">代替オプション</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. ウィンドウ表示形態</strong></td>
+            <td><strong>サイドバー（左スプリット）</strong>をデフォルトにしつつ、<code>float</code> / <code>replace</code>（oil 風に現在バッファ置換）もオプション切替可能</td>
+            <td>デフォルトを <code>float</code> または <code>replace</code> にする</td>
+          </tr>
+          <tr>
+            <td><strong>2. 変更色分けの範囲</strong></td>
+            <td><strong>3 層すべて搭載：</strong>① `:w` 前の保留変更 ② Git ステータス（親Dir伝播あり） ③ Neovim 未保存バッファ (<code>●</code>)</td>
+            <td>まずは Git + 保留変更の 2 層から始める</td>
+          </tr>
+          <tr>
+            <td><strong>3. 削除の安全性</strong></td>
+            <td>デフォルトで <strong>OS のゴミ箱（Trash）</strong>へ移動 + 破壊的操作（削除・上書き）がある場合のみ Confirm Float 表示</td>
+            <td>毎回必ず Confirm Float を出す（<code>oil.nvim</code> のデフォルト寄り）</td>
+          </tr>
+          <tr>
+            <td><strong>4. フィルタ中の編集</strong></td>
+            <td>検索で絞り込んだ状態のまま<strong>リネーム・削除・新規作成を許可</strong>（非表示ノードは <code>visible_ids</code> で保護して誤削除防止）</td>
+            <td>フィルタ中は Read-Only にして編集時は解除させる</td>
+          </tr>
+          <tr>
+            <td><strong>5. アイコン依存</strong></td>
+            <td><code>mini.icons</code> / <code>nvim-web-devicons</code> を自動検出し、どちらも無ければ Nerd Font / ASCII フォールバック（ゼロ依存で動く）</td>
+            <td><code>mini.icons</code> を必須依存にする</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>実装マイルストーン（PR 単位・CodeRabbit レビュー前提）</span></div>
+      <div class="grid-2">
+        <div class="mini-box">
+          <h4>Milestone 1: 基盤 &amp; ツリー閲覧</h4>
+          <p><code>config</code> / <code>node</code> / <code>scanner</code> / <code>window</code> / <code>render</code>（Conceal ID + inline virt_text 罫線・展開/折畳）+ <code>mini.test</code> テスト基盤</p>
+        </div>
+        <div class="mini-box">
+          <h4>Milestone 2: Oil 式バッファ編集エンジン</h4>
+          <p><code>parser</code> / <code>diff</code>（Create/Rename/Move/Copy/Delete + リアルタイム保留ハイライト）/ <code>executor</code>（サイクル解決・Trash・Confirm Float）/ LSP リネーム連携</p>
+        </div>
+        <div class="mini-box">
+          <h4>Milestone 3: 高速ライブ検索 &amp; フィルタ編集</h4>
+          <p><code>search.init</code> 抽象 IF / <code>backend_lua</code>（<code>fd</code> 非同期ストリーミング）/ <code>matcher</code> &amp; <code>score</code>（LuaJIT + タイムスライシング）/ フィルタツリー再構築 + <code>visible_ids</code> 保護</p>
+        </div>
+        <div class="mini-box">
+          <h4>Milestone 4: ステータス色分け &amp; Watcher</h4>
+          <p>非同期 <code>git status</code> + 親ディレクトリ伝播 / <code>&amp;modified</code> バッファ検知 / <code>vim.uv.fs_event</code> 展開ディレクトリ監視 / ドキュメント・ヘルプ整備</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+  // Tab switching
+  const tabBtns = document.querySelectorAll('.tab-btn');
+  const panels = document.querySelectorAll('.panel');
+  tabBtns.forEach(btn => {
+    btn.addEventListener('click', () => {
+      tabBtns.forEach(b => b.classList.remove('active'));
+      panels.forEach(p => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    });
+  });
+
+  const iconDir = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:4px"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+  const iconFile = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:4px"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+
+  // UI Mockup data (Visual vs Raw buffer)
+  const mockRows = [
+    { id: '/001 ', indent: '', tree: '▾ ', icon: iconDir, name: 'lua/', cls: 'c-dir', right: '● git:M', cursor: false },
+    { id: '/002 ', indent: '  ', tree: '▾ ', icon: iconDir, name: 'sap/', cls: 'c-dir', right: '● git:M', cursor: false },
+    { id: '/008 ', indent: '    ', tree: '▾ ', icon: iconDir, name: 'search/', cls: 'c-dir', right: '● git:M', cursor: false },
+    { id: '/014 ', indent: '      ', tree: '├─ ', icon: iconFile, nameHtml: '<span class="c-match">mat</span>cher.<span class="c-match">lua</span>', rawName: 'matcher.lua', cls: 'c-rename', right: '● [M] (git:M)', cursor: true },
+    { id: '/015 ', indent: '      ', tree: '├─ ', icon: iconFile, nameHtml: 'score_v2.<span class="c-match">lua</span>', rawName: 'score_v2.lua', cls: 'c-rename', right: '← score.lua (Rename)', cursor: false },
+    { id: '',      indent: '      ', tree: '└─ ', icon: iconFile, nameHtml: 'fuzzy_cache.<span class="c-match">lua</span>', rawName: 'fuzzy_cache.lua', cls: 'c-create', right: '+ New file', cursor: false },
+    { id: '/019 ', indent: '    ', tree: '├─ ', icon: iconDir, name: 'buffer/', cls: 'c-dir', right: '', cursor: false },
+    { id: '/023 ', indent: '      ', tree: '└─ ', icon: iconFile, nameHtml: 'diff.<span class="c-match">lua</span>', rawName: 'diff.lua', cls: '', right: 'git:A (staged)', cursor: false },
+    { id: '/031 ', indent: '  ', tree: '▸ ', icon: iconDir, name: 'tests/', cls: 'c-dir', right: 'untracked (2)', cursor: false }
+  ];
+
+  const mockLinesEl = document.getElementById('mock-lines');
+  const btnVisual = document.getElementById('btn-visual');
+  const btnRaw = document.getElementById('btn-raw');
+
+  function renderMock(mode) {
+    mockLinesEl.innerHTML = mockRows.map(r => {
+      const label = r.nameHtml || r.name;
+      const rawText = r.rawName || r.name;
+      let leftHtml = '';
+      if (mode === 'visual') {
+        leftHtml = `<span class="c-muted">${r.indent}${r.tree}</span><span class="${r.cls}">${r.icon}${label}</span>`;
+      } else {
+        const idTag = r.id ? `<span class="c-conceal">${r.id.trim()}</span>` : `<span class="c-conceal">NEW</span>`;
+        leftHtml = `<span>${r.indent}</span>${idTag}<span class="${r.cls}">${rawText}</span>`;
+      }
+      return `<div class="nvim-line${r.cursor ? ' cursor' : ''}"><span class="left">${leftHtml}</span><span class="right">${r.right}</span></div>`;
+    }).join('');
+  }
+
+  renderMock('visual');
+  btnVisual.addEventListener('click', () => {
+    btnVisual.classList.add('on');
+    btnRaw.classList.remove('on');
+    renderMock('visual');
+  });
+  btnRaw.addEventListener('click', () => {
+    btnRaw.classList.add('on');
+    btnVisual.classList.remove('on');
+    renderMock('raw');
+  });
+</script>
+</body>
+</html>
