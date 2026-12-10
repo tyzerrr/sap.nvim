@@ -57,10 +57,18 @@ function M.parse(lines, root_path, indent_width)
 	for lnum, line in ipairs(lines) do
 		if line:match("%S") then
 			local indent_len, id, _, name_part = render.parse_line_layout(line)
-			local trimmed = vim.trim(name_part)
-			if trimmed ~= "" then
-				local is_dir = trimmed:sub(-1) == "/"
-				local clean_name = is_dir and trimmed:gsub("/+$", "") or trimmed
+			-- ID 付き既存行では元のファイル名に含まれる前後空白を保持する。
+			-- ID だけ残ってファイル名が空になった行は誤削除を防ぐため解析エラーとする。
+			local effective_part = id and name_part or vim.trim(name_part)
+			if id and effective_part == "" then
+				errors[#errors + 1] = string.format(
+					"L%d: ID /%04d のファイル名が空です（削除する場合は行全体を削除してください）",
+					lnum,
+					id
+				)
+			elseif effective_part ~= "" then
+				local is_dir = effective_part:sub(-1) == "/"
+				local clean_name = is_dir and effective_part:gsub("/+$", "") or effective_part
 				local verr = validate_name(clean_name)
 				if verr then
 					errors[#errors + 1] = string.format("L%d: %s", lnum, verr)

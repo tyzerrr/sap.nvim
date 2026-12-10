@@ -10,7 +10,8 @@ local M = {}
 
 ---@class SapOp
 ---@field type "create"|"rename"|"move"|"copy"|"delete"
----@field src_path? string
+---@field src_path? string 実行時の移動元/コピー元/削除対象パス（親移動後の補正済み）
+---@field orig_src_path? string Snapshot 時点の元パス（LSP willRenameFiles / バッファ追従用）
 ---@field dst_path? string
 ---@field is_dir boolean
 ---@field lnum? integer
@@ -40,6 +41,31 @@ end
 local function path_depth(path)
 	local _, count = path:gsub("/", "")
 	return count
+end
+
+--- 親ディレクトリ表示用の短縮ラベルを返す（ルート `/` 時の nil 連結を防ぐ）。
+---@param parent_path string
+---@return string
+local function format_parent_label(parent_path)
+	if parent_path == "/" then
+		return "/"
+	end
+	local tail = parent_path:match("([^/]+)$")
+	return (tail or parent_path) .. "/"
+end
+
+--- 移動済み親ディレクトリ群を反映した後の期待パスを返す。
+---@param orig_path string
+---@param moved_dirs { src: string, dst: string, id: integer }[]
+---@param self_id? integer
+---@return string
+local function resolve_after_parent_moves(orig_path, moved_dirs, self_id)
+	for _, md in ipairs(moved_dirs) do
+		if md.id ~= self_id and is_descendant(orig_path, md.src) then
+			return md.dst .. orig_path:sub(#md.src + 1)
+		end
+	end
+	return orig_path
 end
 
 --- Snapshot と現在バッファ行群の差分から操作計画と行ごとの Pending 情報を算出する。
@@ -84,8 +110,8 @@ function M.compute(snapshot, lines, indent_width)
 	end
 
 	-- 2. 既存 ID の分類（Keep / Rename / Move / Copy）
-	-- 先に「親ディレクトリの移動・リネーム」を把握するため、まず生（raw）の移動候補を集める。
 	local moved_dirs = {} -- { { src = string, dst = string, id = integer } }
+	local copied_dirs = {} -- { { src = string, dst = string, id = integer } }
 	local raw_moves = {} -- { entry = SapParsedEntry, node = SapNode }
 	local copies = {} -- { entry = SapParsedEntry, node = SapNode }
 	local present_ids = {}
@@ -108,6 +134,9 @@ function M.compute(snapshot, lines, indent_width)
 			for i, entry in ipairs(list) do
 				if i ~= keep_idx then
 					copies[#copies + 1] = { entry = entry, node = node }
+					if node_mod.is_dir(node) then
+						copied_dirs[#copied_dirs + 1] = { src = orig_path, dst = entry.target_path, id = id }
+					end
 				end
 			end
 		else
@@ -118,17 +147,22 @@ function M.compute(snapshot, lines, indent_width)
 			end
 			for i = 2, #list do
 				copies[#copies + 1] = { entry = list[i], node = node }
+				if node_mod.is_dir(node) then
+					copied_dirs[#copied_dirs + 1] = { src = orig_path, dst = list[i].target_path, id = id }
+				end
 			end
 		end
 	end
 
-	-- 移動済み親ディレクトリを深い順に並べて、最深の移動済み祖先を見つけやすくする。
+	-- 移動/コピー済み親ディレクトリを深い順に並べて、最深の祖先を見つけやすくする。
 	table.sort(moved_dirs, function(a, b)
 		return #a.src > #b.src
 	end)
+	table.sort(copied_dirs, function(a, b)
+		return #a.src > #b.src
+	end)
 
-	-- 親移動によって自然に到達するパスを計算し、冗長な子 Move を除外する。
-	-- 浅い親から順に Move すれば、親移動後の実パス（effective_src）から子自身の移動を安全に実行できる。
+	-- 浅い親から順に Move することで、親移動後の実パス（expected_src）から子自身の移動を安全に実行できる。
 	table.sort(raw_moves, function(a, b)
 		return path_depth(a.node.path) < path_depth(b.node.path)
 	end)
@@ -138,15 +172,7 @@ function M.compute(snapshot, lines, indent_width)
 		local entry = item.entry
 		local orig_path = node.path
 		local target_path = entry.target_path
-
-		-- 自分自身が別のディレクトリ配下へ移動・リネームする際の、親移動後の期待パス
-		local expected_src = orig_path
-		for _, md in ipairs(moved_dirs) do
-			if md.id ~= node.id and is_descendant(orig_path, md.src) then
-				expected_src = md.dst .. orig_path:sub(#md.src + 1)
-				break
-			end
-		end
+		local expected_src = resolve_after_parent_moves(orig_path, moved_dirs, node.id)
 
 		if target_path ~= expected_src then
 			local orig_parent = vim.fn.fnamemodify(expected_src, ":h")
@@ -155,6 +181,7 @@ function M.compute(snapshot, lines, indent_width)
 			ops[#ops + 1] = {
 				type = op_type,
 				src_path = expected_src,
+				orig_src_path = orig_path,
 				dst_path = target_path,
 				is_dir = node_mod.is_dir(node),
 				lnum = entry.lnum,
@@ -163,30 +190,42 @@ function M.compute(snapshot, lines, indent_width)
 			pending_by_line[entry.lnum] = {
 				type = op_type,
 				hint = op_type == "rename" and ("← " .. node.name)
-					or ("→ " .. entry.parent_path:match("([^/]+)$") .. "/"),
+					or ("→ " .. format_parent_label(entry.parent_path)),
 			}
 		end
 	end
 
-	-- Copy 操作
+	-- Copy 操作: 親ディレクトリの再帰コピーが自動的に同じパスを生成する子は重複コピーしない。
 	for _, item in ipairs(copies) do
 		local node = item.node
 		local entry = item.entry
-		local src_path = node.path
-		-- コピー元が移動済み親ディレクトリ配下にある場合、移動後パスではなく元パスを参照するが、
-		-- 実行順序は Copy -> Move のため orig_path が確実に存在する。
-		ops[#ops + 1] = {
-			type = "copy",
-			src_path = src_path,
-			dst_path = entry.target_path,
-			is_dir = node_mod.is_dir(node),
-			lnum = entry.lnum,
-			id = node.id,
-		}
-		pending_by_line[entry.lnum] = {
-			type = "copy",
-			hint = "⎘ copy of " .. node.name,
-		}
+		local orig_path = node.path
+		local covered_by_parent_copy = false
+		for _, cd in ipairs(copied_dirs) do
+			if cd.id ~= node.id and is_descendant(orig_path, cd.src) then
+				local expected_copy_dst = cd.dst .. orig_path:sub(#cd.src + 1)
+				if entry.target_path == expected_copy_dst then
+					covered_by_parent_copy = true
+					break
+				end
+			end
+		end
+
+		if not covered_by_parent_copy then
+			ops[#ops + 1] = {
+				type = "copy",
+				src_path = orig_path,
+				orig_src_path = orig_path,
+				dst_path = entry.target_path,
+				is_dir = node_mod.is_dir(node),
+				lnum = entry.lnum,
+				id = node.id,
+			}
+			pending_by_line[entry.lnum] = {
+				type = "copy",
+				hint = "⎘ copy of " .. node.name,
+			}
+		end
 	end
 
 	-- 3. Delete（表示中 visible_ids にあったのに消えた ID のみ削除対象。非表示ノードは保護する）
@@ -215,9 +254,12 @@ function M.compute(snapshot, lines, indent_width)
 			end
 		end
 		if not covered_by_parent then
+			-- 親ディレクトリが改名・移動されている場合、削除対象も移動後の実パスへ補正する。
+			local effective_delete_path = resolve_after_parent_moves(node.path, moved_dirs, node.id)
 			local op = {
 				type = "delete",
-				src_path = node.path,
+				src_path = effective_delete_path,
+				orig_src_path = node.path,
 				is_dir = node_mod.is_dir(node),
 				id = node.id,
 			}

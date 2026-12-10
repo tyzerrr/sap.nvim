@@ -83,17 +83,31 @@ function M.open(ops, root_path, on_confirm)
 		title_pos = "center",
 	})
 
+	local augroup = vim.api.nvim_create_augroup("SapConfirm_" .. win, { clear = true })
 	local decided = false
 	local function finish(accepted)
 		if decided then
 			return
 		end
 		decided = true
+		pcall(vim.api.nvim_del_augroup_by_id, augroup)
 		if vim.api.nvim_win_is_valid(win) then
 			vim.api.nvim_win_close(win, true)
 		end
 		on_confirm(accepted)
 	end
+
+	-- `:close` 等でウィンドウを直接閉じられた場合もキャンセルを確実に通知する。
+	vim.api.nvim_create_autocmd("WinClosed", {
+		group = augroup,
+		pattern = tostring(win),
+		once = true,
+		callback = function()
+			vim.schedule(function()
+				finish(false)
+			end)
+		end,
+	})
 
 	local map_opts = { buffer = buf, nowait = true, silent = true }
 	vim.keymap.set("n", "y", function()
