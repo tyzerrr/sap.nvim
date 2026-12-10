@@ -11,6 +11,7 @@ reviews:
     - "!assets/*.jpg"
     - "!assets/*.mp4"
     - "!doc/tags"
+    - "!docs/*.html"
   path_instructions:
     - path: "**/*.lua"
       instructions: |
