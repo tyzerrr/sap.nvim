@@ -104,10 +104,21 @@ M.defaults = {
 ---@type SapConfig
 local current = vim.deepcopy(M.defaults)
 
+--- サイドバーの表示位置を `"left" | "right"` へ正規化する（不正値はデフォルトの `"left"` へフォールバック）。
+---@param pos any
+---@return "left"|"right"
+function M.normalize_position(pos)
+	if pos == "right" then
+		return "right"
+	end
+	return "left"
+end
+
 ---@param opts? table
 ---@return SapConfig
 function M.setup(opts)
 	current = vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), opts or {})
+	current.view.position = M.normalize_position(current.view.position)
 	if current.view.indent_width < 1 then
 		current.view.indent_width = 2
 	end

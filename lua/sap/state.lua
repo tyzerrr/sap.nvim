@@ -19,6 +19,7 @@ local uv = vim.uv or vim.loop
 ---@field id integer
 ---@field root_path string
 ---@field kind "sidebar"|"float"|"replace"
+---@field position "left"|"right"
 ---@field buf integer
 ---@field win integer
 ---@field prev_win? integer
@@ -80,8 +81,9 @@ end
 ---@param buf integer
 ---@param kind "sidebar"|"float"|"replace"
 ---@param root_path string
+---@param position "left"|"right"
 ---@return integer win
-local function open_window(buf, kind, root_path)
+local function open_window(buf, kind, root_path, position)
 	local cfg = config.get().view
 	local win
 	if kind == "float" then
@@ -102,7 +104,7 @@ local function open_window(buf, kind, root_path)
 		win = vim.api.nvim_get_current_win()
 		vim.api.nvim_win_set_buf(win, buf)
 	else
-		local cmd = cfg.position == "right" and ("botright " .. cfg.width .. "vsplit")
+		local cmd = position == "right" and ("botright " .. cfg.width .. "vsplit")
 			or ("topleft " .. cfg.width .. "vsplit")
 		vim.cmd(cmd)
 		win = vim.api.nvim_get_current_win()
@@ -397,7 +399,7 @@ function Session:open_file(node, split_cmd)
 		return
 	end
 
-	-- sidebar: 元の編集ウィンドウがあればそこへ移動、なければ右へスプリットして開く
+	-- sidebar: 元の編集ウィンドウがあればそこへ移動、なければサイドバーと反対側へスプリットして開く
 	local target_win = self.prev_win
 	if not target_win or not vim.api.nvim_win_is_valid(target_win) or target_win == self.win then
 		for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
@@ -418,7 +420,8 @@ function Session:open_file(node, split_cmd)
 			vim.cmd("edit " .. vim.fn.fnameescape(target_path))
 		end
 	else
-		vim.cmd("rightbelow vsplit " .. vim.fn.fnameescape(target_path))
+		local fallback_split = self.position == "right" and "leftabove vsplit " or "rightbelow vsplit "
+		vim.cmd(fallback_split .. vim.fn.fnameescape(target_path))
 	end
 end
 
@@ -993,24 +996,53 @@ function Session:_attach_events()
 end
 
 --- 新しいエクスプローラセッションを開く。
----@param opts? { path?: string, kind?: "sidebar"|"float"|"replace" }
+---@param opts? { path?: string, kind?: "sidebar"|"float"|"replace", position?: "left"|"right" }
 ---@return SapSession?
 function M.open(opts)
 	highlights.setup()
 	opts = opts or {}
 
+	local cfg = config.get()
+	local requested_position = opts.position ~= nil and config.normalize_position(opts.position) or nil
+	local requested_kind = opts.kind
+	-- position を明示した呼び出しはサイドバー配置を意図するため、kind 未指定時は sidebar とみなす。
+	if requested_position ~= nil and not requested_kind then
+		requested_kind = "sidebar"
+	end
+	local effective_path = opts.path
+
 	if active_session and not active_session.closed then
 		if vim.api.nvim_win_is_valid(active_session.win) then
-			vim.api.nvim_set_current_win(active_session.win)
-			if opts.path then
-				active_session:change_root(opts.path)
+			local want_kind = requested_kind or active_session.kind
+			local want_position = requested_position or active_session.position
+			local layout_changed = want_kind ~= active_session.kind
+				or (want_kind == "sidebar" and want_position ~= active_session.position)
+
+			if not layout_changed then
+				vim.api.nvim_set_current_win(active_session.win)
+				if effective_path then
+					active_session:change_root(effective_path)
+				end
+				return active_session
 			end
-			return active_session
+
+			if active_session:has_pending_changes() then
+				vim.notify(
+					"sap.nvim: レイアウト変更前に未保存の変更を :w または u で確定してください",
+					vim.log.levels.WARN
+				)
+				vim.api.nvim_set_current_win(active_session.win)
+				return active_session
+			end
+
+			effective_path = effective_path or active_session.root_path
+			requested_kind = want_kind
+			requested_position = want_position
 		end
 		active_session:close()
 	end
 
-	local raw_root = opts.path or vim.fn.getcwd()
+	local raw_root = effective_path or vim.fn.getcwd()
 	local real_root = uv.fs_realpath(raw_root) or raw_root
 	local root_path = node_mod.normalize_path(real_root)
 	local entries, serr = scanner.scan_dir_sync(root_path)
@@ -1024,8 +1056,8 @@ function M.open(opts)
 
 	local prev_win = vim.api.nvim_get_current_win()
 	local prev_buf = vim.api.nvim_get_current_buf()
-	local cfg = config.get()
-	local kind = opts.kind or cfg.view.kind
+	local kind = requested_kind or cfg.view.kind
+	local position = requested_position or config.normalize_position(cfg.view.position)
 
 	local buf = vim.api.nvim_create_buf(false, true)
 	local sid = next_session_id
@@ -1040,7 +1072,7 @@ function M.open(opts)
 	vim.api.nvim_set_option_value("tabstop", cfg.view.indent_width, { buf = buf })
 	vim.api.nvim_set_option_value("expandtab", true, { buf = buf })
 
-	local win = open_window(buf, kind, root_path)
+	local win = open_window(buf, kind, root_path, position)
 	render.setup_conceal(win, buf)
 
 	local augroup = vim.api.nvim_create_augroup("SapSession_" .. sid, { clear = true })
@@ -1051,6 +1083,7 @@ function M.open(opts)
 		id = sid,
 		root_path = root_path,
 		kind = kind,
+		position = position,
 		buf = buf,
 		win = win,
 		prev_win = prev_win,
@@ -1117,7 +1150,7 @@ function M.close()
 	end
 end
 
----@param opts? { path?: string, kind?: "sidebar"|"float"|"replace" }
+---@param opts? { path?: string, kind?: "sidebar"|"float"|"replace", position?: "left"|"right" }
 ---@return SapSession?
 function M.toggle(opts)
 	if active_session and not active_session.closed then
