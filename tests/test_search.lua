@@ -134,4 +134,33 @@ T["backend_lua: handles 10k paths swiftly with time-slicing"] = function()
 	backend:stop()
 end
 
+T["backend_lua: operator transitions (^ -> ^a) do not drop matches via stale incremental pool"] = function()
+	local backend = search.create("/tmp")
+	backend.index_ready = true
+	backend.candidates = {
+		{ rel_path = "apple.lua", is_dir = false },
+		{ rel_path = "banana.lua", is_dir = false },
+	}
+
+	local got1 = nil
+	backend:query("^", function(results)
+		got1 = results
+	end)
+	H.wait_until(function()
+		return got1 ~= nil
+	end)
+	expect.equality(#got1, 0)
+
+	local got2 = nil
+	backend:query("^a", function(results)
+		got2 = results
+	end)
+	H.wait_until(function()
+		return got2 ~= nil
+	end)
+	expect.equality(#got2, 1)
+	expect.equality(got2[1].rel_path, "apple.lua")
+	backend:stop()
+end
+
 return T

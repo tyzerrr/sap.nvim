@@ -73,9 +73,29 @@ function M.open(tree_win, opts)
 			if not vim.api.nvim_buf_is_valid(buf) then
 				return
 			end
-			local lines = vim.api.nvim_buf_get_lines(buf, 0, 1, false)
+			local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+			-- 複数行ペースト時は単一行へ正規化し、表示と検索クエリを一致させる。
+			if #lines > 1 then
+				local single = table.concat(lines, " ")
+				vim.api.nvim_buf_set_lines(buf, 0, -1, false, { single })
+				if vim.api.nvim_win_is_valid(win) then
+					pcall(vim.api.nvim_win_set_cursor, win, { 1, #single })
+				end
+				self.on_change(single)
+				return
+			end
 			local query = lines[1] or ""
 			self.on_change(query)
+		end,
+	})
+
+	-- `:close` 等で直接閉じられた場合も空の augroup が蓄積しないよう削除する。
+	vim.api.nvim_create_autocmd("BufWipeout", {
+		group = augroup,
+		buffer = buf,
+		once = true,
+		callback = function()
+			pcall(vim.api.nvim_del_augroup_by_id, augroup)
 		end,
 	})
 
