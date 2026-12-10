@@ -22,6 +22,7 @@ local T = MiniTest.new_set({
 		end,
 		post_case = function()
 			sap.close()
+			sap.setup({})
 		end,
 	},
 })
@@ -252,6 +253,47 @@ T["integration: realtime pending diff highlights appear before :w and replace/to
 		expect.equality(sap.current(), nil)
 	end)
 	H.rm_rf(dir)
+	if not ok then
+		error(err)
+	end
+end
+
+T["integration: escapes statusline %, cancels confirm on close, restores replace buf, and rejects missing dir"] = function()
+	local base = H.create_tmpdir()
+	local dir = base .. "/100%safe"
+	vim.fn.mkdir(dir, "p")
+	local ok, err = pcall(function()
+		H.populate(dir, { ["a.lua"] = "a" })
+
+		-- 1. 存在しないディレクトリは nil を返しセッションを作らない
+		expect.equality(sap.open({ path = base .. "/no_such_dir" }), nil)
+		expect.equality(sap.current(), nil)
+
+		-- 2. replace モードで開いて閉じると元バッファ・ウィンドウが復元される
+		local orig_win = vim.api.nvim_get_current_win()
+		local orig_buf = vim.api.nvim_get_current_buf()
+		local session = sap.open({ path = dir, kind = "replace" })
+		local stl = vim.api.nvim_get_option_value("statusline", { win = session.win, scope = "local" })
+		expect.equality(stl:find("100%%safe", 1, true) ~= nil, true)
+		sap.close()
+		expect.equality(vim.api.nvim_win_is_valid(orig_win), true)
+		expect.equality(vim.api.nvim_win_get_buf(orig_win), orig_buf)
+
+		-- 3. 確認フロート表示中に sap.close() すると確認フロートも閉じられ削除されない
+		sap.setup({
+			fs = { delete_to_trash = false, confirm = "destructive", lsp_rename = false },
+			status = { watch = false, git = false },
+		})
+		local s2 = sap.open({ path = dir, kind = "sidebar" })
+		vim.api.nvim_buf_set_lines(s2.buf, 0, -1, false, {})
+		s2:save()
+		local confirm_win = vim.api.nvim_get_current_win()
+		expect.no_equality(confirm_win, s2.win)
+		sap.close()
+		expect.equality(vim.api.nvim_win_is_valid(confirm_win), false)
+		expect.equality(H.exists(dir .. "/a.lua"), true)
+	end)
+	H.rm_rf(base)
 	if not ok then
 		error(err)
 	end

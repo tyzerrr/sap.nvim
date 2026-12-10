@@ -2,6 +2,7 @@ local MiniTest = require("mini.test")
 local expect = MiniTest.expect
 local H = require("tests.helpers")
 
+local config = require("sap.config")
 local node_mod = require("sap.tree.node")
 local scanner = require("sap.tree.scanner")
 local render = require("sap.buffer.render")
@@ -10,6 +11,7 @@ local highlights = require("sap.status.highlights")
 local T = MiniTest.new_set({
 	hooks = {
 		pre_case = function()
+			config.setup({})
 			highlights.setup()
 		end,
 	},
