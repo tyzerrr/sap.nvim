@@ -21,19 +21,20 @@ local uv = vim.uv or vim.loop
 ---@field candidates SapSearchCandidate[]
 ---@field index_ready boolean
 ---@field indexing boolean
+---@field index_gen integer
 ---@field proc? vim.SystemObj
 ---@field gen integer
 ---@field last_query string
 ---@field last_pool? SapSearchCandidate[]
+---@field last_pool_query string
 ---@field pending_cb? fun(results: SapSearchMatch[], meta: { total: integer, matched: integer, elapsed_ms: number, indexing: boolean })
 local Backend = {}
 Backend.__index = Backend
 
---- 利用可能なファイル列挙 CLI（fd / fdfind / rg / find）を検出してコマンド配列を組み立てる。
----@param root_path string
+--- 利用可能なファイル列挙 CLI（fd / fdfind / rg / find）を検出して NUL 区切りコマンド配列を組み立てる。
 ---@param cfg SapSearchConfig
 ---@return string[]? cmd, string tool_name
-local function build_list_cmd(root_path, cfg)
+local function build_list_cmd(cfg)
 	local fd_bin = nil
 	if vim.fn.executable("fd") == 1 then
 		fd_bin = "fd"
@@ -42,7 +43,7 @@ local function build_list_cmd(root_path, cfg)
 	end
 
 	if fd_bin then
-		local cmd = { fd_bin, "--color=never", "--strip-cwd-prefix", "--path-separator=/" }
+		local cmd = { fd_bin, "--print0", "--color=never", "--strip-cwd-prefix", "--path-separator=/" }
 		if cfg.hidden then
 			cmd[#cmd + 1] = "--hidden"
 			cmd[#cmd + 1] = "--exclude"
@@ -55,7 +56,7 @@ local function build_list_cmd(root_path, cfg)
 	end
 
 	if vim.fn.executable("rg") == 1 then
-		local cmd = { "rg", "--files", "--color=never", "--path-separator=/" }
+		local cmd = { "rg", "--files", "--null", "--color=never", "--path-separator=/" }
 		if cfg.hidden then
 			cmd[#cmd + 1] = "--hidden"
 			cmd[#cmd + 1] = "--glob"
@@ -68,7 +69,7 @@ local function build_list_cmd(root_path, cfg)
 	end
 
 	if vim.fn.executable("find") == 1 then
-		return { "find", ".", "-mindepth", "1", "-not", "-path", "*/.git/*" }, "find"
+		return { "find", ".", "-mindepth", "1", "-not", "-path", "*/.git/*", "-print0" }, "find"
 	end
 
 	return nil, "uv"
@@ -112,17 +113,20 @@ function M.new(root_path)
 		candidates = {},
 		index_ready = false,
 		indexing = false,
+		index_gen = 0,
 		proc = nil,
 		gen = 0,
 		last_query = "",
 		last_pool = nil,
+		last_pool_query = "",
 		pending_cb = nil,
 	}, Backend)
 end
 
---- 実行中の fd プロセスと世代処理を安全に停止する。
+--- 実行中の列挙プロセスと世代処理を安全に停止する。
 function Backend:stop()
 	self.gen = self.gen + 1
+	self.index_gen = self.index_gen + 1
 	self.indexing = false
 	self.pending_cb = nil
 	if self.proc then
@@ -140,6 +144,7 @@ function Backend:invalidate()
 	self.index_ready = false
 	self.last_query = ""
 	self.last_pool = nil
+	self.last_pool_query = ""
 end
 
 --- プロジェクト配下の候補一覧を非同期にインデックスする。
@@ -149,32 +154,37 @@ function Backend:ensure_index(on_update)
 		return
 	end
 	local cfg = config.get().search
+	self.index_gen = self.index_gen + 1
+	local my_index_gen = self.index_gen
 	self.indexing = true
 	self.candidates = {}
-	local cmd, tool = build_list_cmd(self.root_path, cfg)
+	local cmd, tool = build_list_cmd(cfg)
 
 	if not cmd then
 		self.candidates = scan_fallback_uv(self.root_path, cfg.hidden)
 		self.index_ready = true
 		self.indexing = false
 		if on_update then
-			vim.schedule(on_update)
+			vim.schedule(function()
+				if my_index_gen == self.index_gen then
+					on_update()
+				end
+			end)
 		end
 		return
 	end
 
 	local partial = ""
-	local my_gen = self.gen
 
 	local function ingest_chunk(data)
 		if not data or data == "" then
 			return
 		end
 		local text = partial .. data
-		local last_nl = 0
-		for nl_pos in text:gmatch("()\n") do
-			local line = text:sub(last_nl + 1, nl_pos - 1)
-			last_nl = nl_pos
+		local last_sep = 0
+		for sep_pos in text:gmatch("()%z") do
+			local line = text:sub(last_sep + 1, sep_pos - 1)
+			last_sep = sep_pos
 			if line ~= "" then
 				if tool == "find" then
 					line = line:gsub("^%./", "")
@@ -189,7 +199,7 @@ function Backend:ensure_index(on_update)
 				end
 			end
 		end
-		partial = text:sub(last_nl + 1)
+		partial = text:sub(last_sep + 1)
 	end
 
 	local ok, proc = pcall(vim.system, cmd, {
@@ -200,7 +210,8 @@ function Backend:ensure_index(on_update)
 				return
 			end
 			vim.schedule(function()
-				if not self.indexing then
+				-- stop() や別世代の ensure_index() 後に届いた遅延チャンクを完全に無視する。
+				if my_index_gen ~= self.index_gen or not self.indexing then
 					return
 				end
 				ingest_chunk(data)
@@ -209,22 +220,24 @@ function Backend:ensure_index(on_update)
 				end
 			end)
 		end,
-	}, function()
+	}, function(res)
 		vim.schedule(function()
-			if not self.indexing then
+			if my_index_gen ~= self.index_gen or not self.indexing then
 				return
 			end
 			if partial ~= "" then
-				ingest_chunk("\n")
+				ingest_chunk("\0")
 			end
 			self.proc = nil
 			self.indexing = false
-			self.index_ready = true
-			if my_gen == self.gen and on_update then
-				on_update()
-			elseif self.pending_cb then
-				-- インデックス完了時に最新のクエリで最終結果を再計算する。
+			-- 異常終了（権限エラー等）時は部分結果を完了キャッシュにせず再試行可能に残す。
+			if res and res.code == 0 then
+				self.index_ready = true
+			end
+			if self.pending_cb and self.last_query ~= "" then
 				self:query(self.last_query, self.pending_cb)
+			elseif on_update then
+				on_update()
 			end
 		end)
 	end)
@@ -236,12 +249,17 @@ function Backend:ensure_index(on_update)
 		self.index_ready = true
 		self.indexing = false
 		if on_update then
-			vim.schedule(on_update)
+			vim.schedule(function()
+				if my_index_gen == self.index_gen then
+					on_update()
+				end
+			end)
 		end
 	end
 end
 
---- 前回クエリからの増分絞り込みが可能か判定する（否定構文や空白追加時は安全のため全件走査）。
+--- 前回完了した候補集合（pool_query）から増分絞り込みが可能かを判定する。
+--- 演算子（!, $, ^, '）の解釈が変化する遷移では安全のため全件走査へ戻す。
 ---@param prev string
 ---@param cur string
 ---@return boolean
@@ -252,8 +270,7 @@ local function can_refine_incrementally(prev, cur)
 	if cur:sub(1, #prev) ~= prev then
 		return false
 	end
-	-- 除外トークン (!) や末尾一致 ($) を含む途中入力は単調減少にならないため全件走査する。
-	if prev:find("[!$]") or cur:find("[!$]") then
+	if prev:find("[!$^']") or cur:find("[!$^']") then
 		return false
 	end
 	return true
@@ -274,6 +291,7 @@ function Backend:query(query, callback)
 	if trimmed == "" then
 		self.last_query = ""
 		self.last_pool = nil
+		self.last_pool_query = ""
 		callback({}, {
 			total = #self.candidates,
 			matched = 0,
@@ -294,7 +312,7 @@ function Backend:query(query, callback)
 	end
 
 	local pool = self.candidates
-	if self.index_ready and self.last_pool and can_refine_incrementally(self.last_query, trimmed) then
+	if self.index_ready and self.last_pool and can_refine_incrementally(self.last_pool_query, trimmed) then
 		pool = self.last_pool
 	end
 	self.last_query = trimmed
@@ -348,8 +366,10 @@ function Backend:query(query, callback)
 			return
 		end
 
+		-- 完了時のみ last_pool と対応するクエリをペアで更新し、中断クエリとの不整合を防ぐ。
 		if self.index_ready then
 			self.last_pool = next_pool
+			self.last_pool_query = trimmed
 		end
 
 		table.sort(matched_items, function(a, b)
