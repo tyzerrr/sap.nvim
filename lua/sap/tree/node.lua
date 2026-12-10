@@ -18,7 +18,7 @@ local M = {}
 ---@field is_last boolean
 ---@field ancestor_has_next boolean[]
 ---@field is_match? boolean
----@field match_positions? integer[] -- node.name 内の 1-based 文字位置
+---@field match_positions? integer[] -- node.name 内の 1-based バイト位置
 
 ---@class SapTree
 ---@field root_path string
@@ -29,11 +29,13 @@ local M = {}
 local SapTree = {}
 SapTree.__index = SapTree
 
---- パス区切りを `/` に統一し、ルート以外の末尾 `/` を取り除く。
+--- パス区切りを正規化し、ルート以外の末尾 `/` を取り除く。
+--- POSIX では `\` がファイル名として有効なため、Windows のみ `\` を `/` に変換する。
 ---@param path string
 ---@return string
 function M.normalize_path(path)
-	local p = path:gsub("\\", "/"):gsub("/+", "/")
+	local p = vim.fn.has("win32") == 1 and path:gsub("\\", "/") or path
+	p = p:gsub("/+", "/")
 	if #p > 1 and p:sub(-1) == "/" then
 		p = p:sub(1, -2)
 	end
@@ -121,6 +123,19 @@ function SapTree:ensure_node(parent, name, entry_type, link_target_type)
 	local full_path = M.join_path(parent.path, name)
 	local existing = self.by_path[full_path]
 	if existing then
+		local was_dir = M.is_dir(existing)
+		local will_be_dir = entry_type == "directory" or link_target_type == "directory"
+		-- directory から非 directory へ型が変わった場合、古い子孫キャッシュが残らないよう破棄する。
+		if was_dir and not will_be_dir then
+			if existing.children then
+				for _, child in ipairs(existing.children) do
+					self:_unregister_subtree(child)
+				end
+			end
+			existing.children = nil
+			existing.loaded = false
+			existing.expanded = false
+		end
 		existing.name = name
 		existing.type = entry_type
 		existing.link_target_type = link_target_type
@@ -266,8 +281,13 @@ function SapTree:build_filtered_rows(matches)
 
 			for idx, part in ipairs(parts) do
 				local is_leaf = (idx == #parts)
-				local entry_type = (not is_leaf or m.is_dir) and "directory" or "file"
-				local child_node = self:ensure_node(cur_node, part, entry_type)
+				local full_path = M.join_path(cur_node.path, part)
+				-- 既にスキャン済みのノード（シンボリックリンク種別等）は上書きせず再利用する。
+				local child_node = self.by_path[full_path]
+				if not child_node then
+					local entry_type = (not is_leaf or m.is_dir) and "directory" or "file"
+					child_node = self:ensure_node(cur_node, part, entry_type)
+				end
 
 				local child_v = cur_v.children_map[part]
 				if not child_v then

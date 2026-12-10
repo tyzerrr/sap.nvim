@@ -204,4 +204,54 @@ T["render: formats conceal IDs, parses layout, and sets 3-layer highlights"] = f
 	vim.api.nvim_buf_delete(buf, { force = true })
 end
 
+T["node: invalidates descendant cache on dir->file type change and preserves symlink metadata in search"] = function()
+	local tree = node_mod.new("/tmp/proj")
+	tree:set_children(tree.root, {
+		{ name = "d", type = "directory" },
+		{ name = "link.lua", type = "link", link_target_type = "file" },
+	})
+	local d = tree.by_path["/tmp/proj/d"]
+	d.expanded = true
+	tree:set_children(d, { { name = "x.lua", type = "file" } })
+	expect.no_equality(tree.by_path["/tmp/proj/d/x.lua"], nil)
+
+	-- d が file に変わったとき子孫キャッシュを破棄する
+	tree:set_children(tree.root, {
+		{ name = "d", type = "file" },
+		{ name = "link.lua", type = "link", link_target_type = "file" },
+	})
+	expect.equality(tree.by_path["/tmp/proj/d/x.lua"], nil)
+	expect.equality(d.children, nil)
+	expect.equality(d.loaded, false)
+	expect.equality(d.expanded, false)
+
+	-- 検索行構築でも既存 symlink の種別を壊さない
+	local rows = tree:build_filtered_rows({
+		{ rel_path = "link.lua", score = 10, positions = { 1, 2 } },
+	})
+	expect.equality(rows[1].node.type, "link")
+	expect.equality(rows[1].node.link_target_type, "file")
+
+	-- POSIX 環境ではバックスラッシュを保持する
+	if vim.fn.has("win32") == 0 then
+		expect.equality(node_mod.normalize_path("/tmp/a\\b"), "/tmp/a\\b")
+	end
+end
+
+T["render: restores undolevels even if write_lines fails on nomodifiable buffer"] = function()
+	local tree = node_mod.new("/tmp/proj")
+	tree:set_children(tree.root, { { name = "a.lua", type = "file" } })
+	local rows = tree:visible_rows()
+
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_option_value("undolevels", 500, { buf = buf })
+	vim.api.nvim_set_option_value("modifiable", false, { buf = buf })
+
+	local ok = pcall(render.write_lines, buf, rows, { clear_undo = true })
+	expect.equality(ok, false)
+	expect.equality(vim.api.nvim_get_option_value("undolevels", { buf = buf }), 500)
+
+	vim.api.nvim_buf_delete(buf, { force = true })
+end
+
 return T
