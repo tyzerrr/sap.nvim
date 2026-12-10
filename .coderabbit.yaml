@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "ja-JP"
+reviews:
+  profile: "chill"
+  high_level_summary: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!assets/*.jpg"
+    - "!assets/*.mp4"
+    - "!doc/tags"
+  path_instructions:
+    - path: "**/*.lua"
+      instructions: |
+        - コメントは日本語で、原則 WHY のみを書く方針。コードを読めば分かる WHAT のコメントを増やす提案はしないこと。
+        - 内部実装の過度なモック化を勧めないこと。ファイル操作や git 連携は一時ディレクトリに本物のファイル／リポジトリを作って検証する方針。
+    - path: "lua/**/*.lua"
+      instructions: |
+        - ウィンドウ設定は他のウィンドウへ漏れないよう nvim_set_option_value(..., { win = win, scope = "local" }) を使う。
+        - autocmd・ウィンドウ・バッファの後始末（close 時の augroup 削除、fs_event の unwatch、タイマー停止、非同期プロセスの kill）に漏れがないか確認すること。
+        - fd / git などの外部コマンドは vim.system 等で非同期に呼ぶ。UI 操作をコールバックから直接行わず vim.schedule を挟んでいるかを見る。
+        - ファイルシステムの破壊的操作（削除・リネーム・上書き・移動）の安全性と、シンボリックリンクや同名衝突のエッジケースを重点的に確認すること。
+        - macOS と Linux（CI は ubuntu）で fs_event の挙動やパスの大文字小文字扱いが異なる点に注意すること。
+    - path: "tests/**/*"
+      instructions: |
+        - テストの検証内容を弱める変更がないか確認すること。固定の sleep に頼りすぎてフレーキーにならないかも見る。

@@ -1,0 +1,5 @@
+deps/
+CLAUDE.local.md
+.demo-frames/
+doc/tags
+.DS_Store
