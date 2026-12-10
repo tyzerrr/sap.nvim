@@ -403,7 +403,7 @@ function Session:open_file(node, split_cmd)
 		for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
 			local b = vim.api.nvim_win_get_buf(w)
 			local ft = vim.api.nvim_get_option_value("filetype", { buf = b })
-			if w ~= self.win and ft ~= "sap" and ft ~= "sap_prompt" then
+			if w ~= self.win and ft ~= "sap" and ft ~= "sap_prompt" and ft ~= "sap_prompt_spacer" then
 				target_win = w
 				break
 			end
@@ -579,7 +579,7 @@ function Session:open_search()
 		)
 		return
 	end
-	if self.prompt and vim.api.nvim_win_is_valid(self.prompt.win) then
+	if self.prompt and not self.prompt.closed and vim.api.nvim_win_is_valid(self.prompt.win) then
 		self.prompt:focus()
 		return
 	end
