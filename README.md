@@ -1,5 +1,125 @@
 # sap.nvim
 
-A Neovim file explorer that blends `oil.nvim`'s buffer-based editing experience with a hierarchical tree view, fast fuzzy search/filtering, and live status highlighting.
+A Neovim file explorer that blends **`oil.nvim`'s buffer-based editing experience** with a **hierarchical tree view**, **fast `snacks`-style live fuzzy search/filtering**, and **3-layer status highlighting**.
 
-> **Work in Progress**
+> **Sap** = the *oil* that flows through a *tree*.
+
+## Features
+
+- **Edit your file tree like a normal buffer (`oil.nvim`-style):**
+  - Rename inline (`cw`), create files/directories (`o` + name, trailing `/` for dirs, nested paths like `a/b/c.lua` supported), delete (`dd`), move across directories (`dd` → `p` or `>>` / `<<`), and copy recursively (`yy` → `p`).
+  - Tree guides (`├─`, `└─`, `▾`, `▸`) and icons are rendered via `inline` extmarks while node IDs are hidden via `conceallevel=3`, so normal Vim motions never break tree formatting.
+  - Safe `:w` execution: handles rename cycles (`a ↔ b`) via temporary staging, parent+child simultaneous renames, child rescue during parent deletion, OS Trash deletion, confirmation float for destructive changes, and LSP `workspace/willRenameFiles` / `didRenameFiles` + open buffer path sync.
+- **Fast live fuzzy search & in-place filtered tree editing:**
+  - Async file streaming via `fd` (with automatic fallback to `rg` → `find` → `vim.uv`) paired with a pure LuaJIT byte-level fuzzy matcher (`string.byte`, incremental refinement, 8ms frame time-slicing).
+  - Supports `fzf`-style query syntax: space-separated AND, `'exact`, `^prefix`, `suffix$`, `!negate`, and `smartcase`, with `filename_bonus` and word-boundary scoring.
+  - Renders matching results as a slim expanded tree with match character highlights—and lets you **edit filtered results directly** while protecting non-visible nodes from accidental deletion.
+  - Pluggable search backend boundary (`lua/sap/search/init.lua`) ready for a future Rust (`frizbee`/`nucleo`) backend.
+- **3-layer live status highlighting:**
+  1. **Pending buffer edits** (before `:w`): real-time diff colors (`Create` / `Rename` / `Move` / `Copy` / `Delete`) and inline hints (`← old_name`, `+ new`).
+  2. **Async Git status**: `git status --porcelain=v1 -z` with status bubbling up to parent directories.
+  3. **Unsaved Neovim buffers**: live `●` indicator for files with `&modified = true`.
+- **Flexible layouts & filesystem watcher:**
+  - `sidebar` (left/right), `float`, and `replace` (`oil.nvim`-style) window modes.
+  - Per-expanded-directory `vim.uv.fs_event` watcher (macOS & Linux compatible) with debounce and full resource cleanup on close.
+
+## Requirements
+
+- Neovim **0.11+**
+- Optional (recommended):
+  - [`fd`](https://github.com/sharkdp/fd) for fastest live search (falls back to `rg` → `find` → `vim.uv`)
+  - `git` for Git status highlighting
+  - [`mini.icons`](https://github.com/echasnovski/mini.icons) or [`nvim-web-devicons`](https://github.com/nvim-tree/nvim-web-devicons) for file icons
+
+Run `:checkhealth sap` to verify your environment.
+
+## Installation (`lazy.nvim`)
+
+```lua
+{
+  "tyzerrr/sap.nvim",
+  cmd = "Sap",
+  keys = {
+    { "<leader>e", function() require("sap").toggle() end, desc = "Toggle sap.nvim explorer" },
+    { "-", function() require("sap").open({ kind = "float" }) end, desc = "Open sap.nvim (float)" },
+  },
+  opts = {},
+}
+```
+
+## Commands
+
+- `:Sap` — Open explorer in current working directory
+- `:Sap [path]` — Open explorer at `[path]`
+- `:Sap --sidebar` / `:Sap --float` / `:Sap --replace` — Open with specific layout
+- `:Sap --toggle` — Toggle explorer window
+
+## Default Keymaps
+
+| Key | Action |
+| :--- | :--- |
+| `<CR>` | Open file / Toggle directory expand |
+| `<Tab>` | Toggle directory expand |
+| `/` | Open live fuzzy search prompt |
+| `<Esc>` | Clear search filter |
+| `-` | Go to parent directory |
+| `g.` | Toggle hidden files |
+| `gR` | Refresh tree, git status, and search index |
+| `<C-s>` / `<C-v>` | Open file in horizontal / vertical split |
+| `g?` | Show help float |
+| `q` | Close explorer |
+| `:w` | Commit buffer edits to filesystem |
+
+## Configuration
+
+```lua
+require("sap").setup({
+  view = {
+    kind = "sidebar", -- "sidebar" | "float" | "replace"
+    position = "left", -- "left" | "right"
+    width = 38,
+    show_hidden = false,
+    indent_width = 2,
+    icons = true,
+    float = {
+      width = 0.7,
+      height = 0.75,
+      border = "rounded",
+    },
+  },
+  fs = {
+    delete_to_trash = true,
+    confirm = "destructive", -- "destructive" | "always" | "never"
+    lsp_rename = true,
+  },
+  search = {
+    backend = "lua", -- "lua" | "auto"
+    max_results = 200,
+    smartcase = true,
+    ignorecase = true,
+    filename_bonus = true,
+    tick_budget_ms = 8,
+    hidden = false,
+    ignored = false,
+  },
+  status = {
+    git = true,
+    pending = true,
+    buf_modified = true,
+    watch = true,
+  },
+})
+```
+
+## Development & Testing
+
+```bash
+make test          # Run full mini.test suite
+make check-format  # Verify stylua formatting
+```
+
+See [`docs/architecture.html`](docs/architecture.html) for interactive architecture and sequence diagrams.
+
+## License
+
+MIT

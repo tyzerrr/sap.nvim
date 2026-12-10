@@ -1,0 +1,80 @@
+*sap.txt*  Editable tree file explorer with fast fuzzy search for Neovim
+
+==============================================================================
+CONTENTS                                                        *sap-contents*
+
+1. Introduction ............................................. |sap-intro|
+2. Commands ................................................. |sap-commands|
+3. Editing Workflow ......................................... |sap-editing|
+4. Live Search .............................................. |sap-search|
+5. Configuration ............................................ |sap-config|
+6. Highlight Groups ......................................... |sap-highlights|
+
+==============================================================================
+1. INTRODUCTION                                                    *sap-intro*
+
+sap.nvim combines `oil.nvim`-style buffer filesystem editing with a
+hierarchical tree view, fast asynchronous fuzzy filtering, and 3-layer status
+highlighting (pending edits, git status, and modified Neovim buffers).
+
+Run `:checkhealth sap` to inspect optional dependencies (`fd`, `git`, icons).
+
+==============================================================================
+2. COMMANDS                                                     *sap-commands*
+
+:Sap [path] [--sidebar|--float|--replace|--toggle]                      *:Sap*
+    Open or toggle the sap.nvim explorer at `[path]` (default: current
+    working directory).
+
+==============================================================================
+3. EDITING WORKFLOW                                              *sap-editing*
+
+The tree buffer is a regular editable Neovim buffer (`buftype=acwrite`):
+- Edit a name inline to rename it.
+- Add a new line to create a file (append `/` for a directory, or specify
+  nested paths such as `dir/sub/file.lua`).
+- Delete a line (`dd`) to delete, or paste it (`p`) under another directory
+  to move it.
+- Yank (`yy`) and paste (`p`) to copy files or directories recursively.
+- Indent (`>>`) / dedent (`<<`) to move entries across directory levels.
+- Run `:w` to commit all pending changes safely.
+
+==============================================================================
+4. LIVE SEARCH                                                    *sap-search*
+
+Press `/` inside the tree buffer to open the live fuzzy search prompt.
+Supported `fzf`-style query tokens:
+- `foo bar`   AND match across space-separated tokens
+- `'exact`    Exact substring match
+- `^prefix`   Prefix match
+- `suffix$`   Suffix match
+- `!exclude`  Exclude matching paths
+
+Press `<CR>`, `<Tab>`, or `<Esc>` in the prompt to move focus to the filtered
+tree. You can edit visible filtered rows directly and commit with `:w`; hidden
+nodes outside the current filter are protected from deletion.
+
+==============================================================================
+5. CONFIGURATION                                                  *sap-config*
+
+Call `require("sap").setup(opts)` to customize view, fs, search, status, and
+keymaps options. See README.md for the full default schema.
+
+==============================================================================
+6. HIGHLIGHT GROUPS                                           *sap-highlights*
+
+Base:
+- `SapDir`, `SapFile`, `SapLink`, `SapTreeGuide`, `SapMatchChar`
+
+Pending edits (Layer 1):
+- `SapPendingCreate`, `SapPendingRename`, `SapPendingMove`, `SapPendingCopy`,
+  `SapPendingDelete`, `SapPendingHint`
+
+Git status (Layer 2):
+- `SapGitModified`, `SapGitAdded`, `SapGitUntracked`, `SapGitDeleted`,
+  `SapGitRenamed`, `SapGitConflict`, `SapGitIgnored`
+
+Buffer state (Layer 3):
+- `SapBufModified`
+
+vim:tw=78:ts=8:ft=help:norl:
