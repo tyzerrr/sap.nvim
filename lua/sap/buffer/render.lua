@@ -110,9 +110,12 @@ function M.write_lines(buf, rows, opts)
 	if opts and opts.clear_undo then
 		vim.api.nvim_set_option_value("undolevels", -1, { buf = buf })
 	end
-	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	local ok, err = pcall(vim.api.nvim_buf_set_lines, buf, 0, -1, false, lines)
 	if opts and opts.clear_undo then
 		vim.api.nvim_set_option_value("undolevels", prev_undolevels, { buf = buf })
+	end
+	if not ok then
+		error(err)
 	end
 	vim.api.nvim_set_option_value("modified", false, { buf = buf })
 end
