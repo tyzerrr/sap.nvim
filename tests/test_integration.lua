@@ -299,4 +299,85 @@ T["integration: escapes statusline %, cancels confirm on close, restores replace
 	end
 end
 
+T["integration: sidebar position supports left (default), right, per-call switch, and right fallback split"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, { ["hello.lua"] = "return 1" })
+
+		-- 1. デフォルトは左側 ("left")
+		expect.equality(require("sap.config").get().view.position, "left")
+		local edit_win = vim.api.nvim_get_current_win()
+		local s_left = sap.open({ path = dir })
+		expect.equality(s_left.position, "left")
+		local left_col = vim.api.nvim_win_get_position(s_left.win)[2]
+		local edit_col = vim.api.nvim_win_get_position(edit_win)[2]
+		expect.equality(left_col < edit_col, true)
+
+		-- 2. 開いたまま position = "right" で右側へ切り替えられる（root_path を維持）
+		local s_right = sap.open({ position = "right" })
+		expect.equality(s_right.position, "right")
+		expect.equality(s_right.root_path, s_left.root_path)
+		local right_col = vim.api.nvim_win_get_position(s_right.win)[2]
+		local edit_col_after = vim.api.nvim_win_get_position(edit_win)[2]
+		expect.equality(right_col > edit_col_after, true)
+
+		-- 3. 未保存編集があるときはレイアウト切替をブロックして編集を守る
+		vim.api.nvim_buf_set_lines(s_right.buf, 0, -1, false, { "unsaved.lua" })
+		local kept = sap.open({ position = "left" })
+		expect.equality(kept.id, s_right.id)
+		expect.equality(kept.position, "right")
+		sap.close()
+
+		-- 4. setup({ view = { position = "right" } }) が既定配置になり、不正値は "left" へフォールバック
+		sap.setup({
+			view = { position = "invalid_side" },
+			fs = { delete_to_trash = false, confirm = "never", lsp_rename = false },
+			status = { watch = false, git = false },
+		})
+		expect.equality(require("sap.config").get().view.position, "left")
+
+		sap.setup({
+			view = { position = "right" },
+			fs = { delete_to_trash = false, confirm = "never", lsp_rename = false },
+			status = { watch = false, git = false },
+		})
+		local s_cfg_right = sap.open({ path = dir })
+		expect.equality(s_cfg_right.position, "right")
+		local cfg_right_col = vim.api.nvim_win_get_position(s_cfg_right.win)[2]
+		local cfg_edit_col = vim.api.nvim_win_get_position(edit_win)[2]
+		expect.equality(cfg_right_col > cfg_edit_col, true)
+
+		-- 右サイドバー上で検索プロンプトを開いても右サイドバーと同じ列に揃う
+		s_cfg_right:open_search()
+		expect.equality(vim.api.nvim_win_get_position(s_cfg_right.prompt.spacer_win)[2], cfg_right_col)
+		s_cfg_right:clear_search()
+
+		-- 5. 右サイドバーのみ残った状態でファイルを開くと、サイドバーの左側へスプリットされる
+		vim.api.nvim_win_close(edit_win, true)
+		local file_node = s_cfg_right.tree.by_path[dir .. "/hello.lua"]
+		s_cfg_right:open_file(file_node)
+		local opened_win = vim.api.nvim_get_current_win()
+		expect.no_equality(opened_win, s_cfg_right.win)
+		expect.equality(
+			vim.api.nvim_win_get_position(opened_win)[2] < vim.api.nvim_win_get_position(s_cfg_right.win)[2],
+			true
+		)
+		sap.close()
+
+		-- 6. :Sap --right / :Sap --left コマンドで位置を指定できる
+		if vim.fn.exists(":Sap") == 0 then
+			vim.cmd("runtime plugin/sap.lua")
+		end
+		vim.cmd("Sap --right " .. vim.fn.fnameescape(dir))
+		expect.equality(sap.current().position, "right")
+		vim.cmd("Sap --left")
+		expect.equality(sap.current().position, "left")
+		sap.close()
+	end)
+	H.rm_rf(dir)
+	if not ok then
+		error(err)
+	end
+end
+
 return T
