@@ -13,7 +13,7 @@ test-file: deps
 	TEST_FILE=$(FILE) $(NVIM) --headless --noplugin -u scripts/minimal_init.lua -l scripts/run_tests.lua
 
 format:
-	stylua lua plugin scripts tests
+	stylua lua scripts tests $(wildcard plugin)
 
 check-format:
-	stylua --check lua plugin scripts tests
+	stylua --check lua scripts tests $(wildcard plugin)
