@@ -10,6 +10,9 @@ local definitions = {
 	SapTreeGuide = { link = "NonText" },
 	SapConcealId = { link = "Ignore" },
 	SapMatchChar = { link = "IncSearch" },
+	SapPromptNormal = { link = "NormalFloat" },
+	SapPromptBorder = { link = "DiagnosticInfo" },
+	SapPromptTitle = { link = "DiagnosticInfo" },
 	SapPromptPrefix = { link = "DiagnosticInfo" },
 	SapPromptMeta = { link = "Comment" },
 

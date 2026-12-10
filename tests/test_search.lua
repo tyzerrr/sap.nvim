@@ -5,6 +5,7 @@ local H = require("tests.helpers")
 local score_mod = require("sap.search.score")
 local matcher = require("sap.search.matcher")
 local search = require("sap.search")
+local prompt_mod = require("sap.search.prompt")
 
 local T = MiniTest.new_set()
 
@@ -161,6 +162,39 @@ T["backend_lua: operator transitions (^ -> ^a) do not drop matches via stale inc
 	expect.equality(#got2, 1)
 	expect.equality(got2[1].rel_path, "apple.lua")
 	backend:stop()
+end
+
+T["prompt: opens bordered float above split with spacer and cleans up both windows on close"] = function()
+	local tree_buf = vim.api.nvim_create_buf(false, true)
+	vim.cmd("topleft 40vsplit")
+	local tree_win = vim.api.nvim_get_current_win()
+	vim.api.nvim_win_set_buf(tree_win, tree_buf)
+
+	local prompt = prompt_mod.open(tree_win, {
+		on_change = function() end,
+		on_focus_tree = function() end,
+		on_clear = function() end,
+	})
+	vim.cmd("stopinsert")
+
+	expect.equality(vim.api.nvim_win_is_valid(prompt.win), true)
+	expect.equality(vim.api.nvim_win_is_valid(prompt.spacer_win), true)
+	local wcfg = vim.api.nvim_win_get_config(prompt.win)
+	expect.equality(wcfg.relative, "win")
+	expect.equality(wcfg.win, prompt.spacer_win)
+	expect.no_equality(wcfg.border, nil)
+
+	local pwin, swin = prompt.win, prompt.spacer_win
+	prompt:close()
+	expect.equality(vim.api.nvim_win_is_valid(pwin), false)
+	expect.equality(vim.api.nvim_win_is_valid(swin), false)
+
+	if vim.api.nvim_win_is_valid(tree_win) then
+		vim.api.nvim_win_close(tree_win, true)
+	end
+	if vim.api.nvim_buf_is_valid(tree_buf) then
+		vim.api.nvim_buf_delete(tree_buf, { force = true })
+	end
 end
 
 return T
