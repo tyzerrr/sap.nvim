@@ -22,9 +22,10 @@ Run `:checkhealth sap` to inspect optional dependencies (`fd`, `git`, icons).
 ==============================================================================
 2. COMMANDS                                                     *sap-commands*
 
-:Sap [path] [--sidebar|--float|--replace|--toggle]                      *:Sap*
+:Sap [path] [--sidebar|--float|--replace|--left|--right|--toggle]       *:Sap*
     Open or toggle the sap.nvim explorer at `[path]` (default: current
-    working directory).
+    working directory). `--left` (default) and `--right` dock the sidebar on
+    the respective edge.
 
 ==============================================================================
 3. EDITING WORKFLOW                                              *sap-editing*
@@ -58,7 +59,10 @@ nodes outside the current filter are protected from deletion.
 5. CONFIGURATION                                                  *sap-config*
 
 Call `require("sap").setup(opts)` to customize view, fs, search, status, and
-keymaps options. See README.md for the full default schema.
+keymaps options. In particular, set `view.position` to `"left"` (default) or
+`"right"` to control which side the sidebar docks to, or pass
+`{ position = "left" | "right" }` to `require("sap").open()` / `toggle()`.
+See README.md for the full default schema.
 
 ==============================================================================
 6. HIGHLIGHT GROUPS                                           *sap-highlights*

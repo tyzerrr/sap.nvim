@@ -56,6 +56,7 @@ Run `:checkhealth sap` to verify your environment.
 - `:Sap` — Open explorer in current working directory
 - `:Sap [path]` — Open explorer at `[path]`
 - `:Sap --sidebar` / `:Sap --float` / `:Sap --replace` — Open with specific layout
+- `:Sap --left` / `:Sap --right` — Open sidebar on the left (default) or right side
 - `:Sap --toggle` — Toggle explorer window
 
 ## Default Keymaps
@@ -76,11 +77,37 @@ Run `:checkhealth sap` to verify your environment.
 
 ## Configuration
 
+### Sidebar Position (`left` / `right`)
+
+By default, the sidebar opens on the **left** (`view.position = "left"`). Set `view.position = "right"` to dock it on the right side instead:
+
+```lua
+require("sap").setup({
+  view = {
+    position = "right", -- "left" (default) | "right"
+  },
+})
+```
+
+You can also override the side per invocation via the Lua API or `:Sap` flags (even while the explorer is already open):
+
+```lua
+require("sap").open({ position = "left" })
+require("sap").toggle({ position = "right" })
+```
+
+```vim
+:Sap --left
+:Sap --right
+```
+
+### Full Default Configuration
+
 ```lua
 require("sap").setup({
   view = {
     kind = "sidebar", -- "sidebar" | "float" | "replace"
-    position = "left", -- "left" | "right"
+    position = "left", -- "left" (default) | "right"
     width = 38,
     show_hidden = false,
     indent_width = 2,
