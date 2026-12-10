@@ -9,6 +9,7 @@ reviews:
     drafts: false
   path_filters:
     - "!assets/*.jpg"
+    - "!assets/*.gif"
     - "!assets/*.mp4"
     - "!doc/tags"
     - "!docs/*.html"
