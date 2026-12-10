@@ -15,9 +15,11 @@ local function rel(path, root_path)
 end
 
 --- 変更一覧をフロートウィンドウで確認させ、承認されたら on_confirm(true) を呼ぶ。
+--- 呼び出し元がセッション終了時にキャンセルできるよう cancel 関数を返す。
 ---@param ops SapOp[]
 ---@param root_path string
 ---@param on_confirm fun(accepted: boolean)
+---@return fun() cancel
 function M.open(ops, root_path, on_confirm)
 	local lines = {}
 	local hls = {}
@@ -128,6 +130,10 @@ function M.open(ops, root_path, on_confirm)
 	vim.keymap.set("n", "<Esc>", function()
 		finish(false)
 	end, map_opts)
+
+	return function()
+		finish(false)
+	end
 end
 
 return M

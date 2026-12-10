@@ -32,10 +32,10 @@ function M.check()
 	-- ゴミ箱ユーティリティ
 	if vim.fn.executable("trash") == 1 or vim.fn.executable("gio") == 1 or vim.fn.executable("trash-put") == 1 then
 		vim.health.ok("Trash utility found (safe deletion enabled)")
-	elseif vim.fn.has("mac") == 1 then
+	elseif vim.fn.has("mac") == 1 and vim.fn.isdirectory(vim.fn.expand("~/.Trash")) == 1 then
 		vim.health.ok("macOS ~/.Trash fallback available for safe deletion")
 	else
-		vim.health.info("No trash utility (`trash`, `gio`, `trash-put`) found; delete will remove files directly")
+		vim.health.warn("No trash utility or ~/.Trash found; delete will remove files directly")
 	end
 
 	-- アイコンプラグイン

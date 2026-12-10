@@ -22,6 +22,7 @@ local uv = vim.uv or vim.loop
 ---@field buf integer
 ---@field win integer
 ---@field prev_win? integer
+---@field prev_buf? integer
 ---@field tree SapTree
 ---@field rows SapRow[]
 ---@field rows_by_id table<integer, SapRow>
@@ -38,6 +39,9 @@ local uv = vim.uv or vim.loop
 ---@field watcher? SapWatcher
 ---@field augroup integer
 ---@field diff_timer? uv.uv_timer_t
+---@field cancel_confirm? fun()
+---@field reload_gen integer
+---@field dirty_fs boolean
 ---@field rendering boolean
 ---@field closed boolean
 local Session = {}
@@ -46,6 +50,13 @@ Session.__index = Session
 local next_session_id = 1
 ---@type SapSession?
 local active_session = nil
+
+--- statusline へ埋め込む外部由来テキスト内の `%` をエスケープし、式インジェクションを防ぐ。
+---@param s string
+---@return string
+local function escape_statusline(s)
+	return (s:gsub("%%", "%%%%"))
+end
 
 --- Neovim 上で開かれている通常バッファのうち &modified=true の絶対パス集合を収集する。
 ---@return table<string, boolean>
@@ -151,9 +162,9 @@ function Session:update_statusline()
 		short_root = self.root_path
 	end
 
-	local parts = { " SAP ", short_root }
+	local parts = { " SAP ", escape_statusline(short_root) }
 	if self.search_query ~= "" then
-		parts[#parts + 1] = string.format("[/%s]", self.search_query)
+		parts[#parts + 1] = string.format("[/%s]", escape_statusline(self.search_query))
 	end
 
 	if self.pending_diff and #self.pending_diff.ops > 0 then
@@ -272,6 +283,13 @@ function Session:schedule_pending_diff()
 			self.pending_diff = diff.compute(self.snapshot, lines, config.get().view.indent_width)
 			self:refresh_decorations()
 			self:update_statusline()
+
+			-- 編集中に保留されていた外部 FS 変更があれば、undo 等で編集が解消された時点で反映する。
+			if self.dirty_fs and #self.pending_diff.ops == 0 and #self.pending_diff.errors == 0 then
+				self.dirty_fs = false
+				self.search_backend:invalidate()
+				self:reload_all({ force = true })
+			end
 		end)
 	end)
 end
@@ -317,8 +335,11 @@ function Session:toggle_dir(node)
 	if node.loaded then
 		self:redraw({ keep_cursor_path = node.path })
 	else
-		scanner.scan_dir_async(node.path, function(entries, err)
-			if self.closed then
+		local target_tree = self.tree
+		local target_path = node.path
+		scanner.scan_dir_async(target_path, function(entries, err)
+			-- スキャン中にセッション終了・ルート切替が起きた場合は古い結果を捨てる。
+			if self.closed or self.tree ~= target_tree or target_tree.by_path[target_path] ~= node then
 				return
 			end
 			if err or not entries then
@@ -326,8 +347,13 @@ function Session:toggle_dir(node)
 				vim.notify("sap.nvim: ディレクトリ読み込み失敗: " .. tostring(err), vim.log.levels.ERROR)
 				return
 			end
-			self.tree:set_children(node, entries)
-			self:redraw({ keep_cursor_path = node.path })
+			target_tree:set_children(node, entries)
+			-- スキャン中にユーザーが編集を始めていたら再描画を保留して編集内容を守る。
+			if self:has_pending_changes() then
+				self.dirty_fs = true
+				return
+			end
+			self:redraw({ keep_cursor_path = target_path })
 		end)
 	end
 end
@@ -337,6 +363,16 @@ end
 ---@param split_cmd? "split"|"vsplit"
 function Session:open_file(node, split_cmd)
 	local target_path = node.path
+	if self.kind == "float" or self.kind == "replace" then
+		if self:has_pending_changes() then
+			vim.notify(
+				"sap.nvim: 未保存のツリー編集があります。先に :w で確定するか u で取り消してください",
+				vim.log.levels.WARN
+			)
+			return
+		end
+	end
+
 	if self.kind == "float" then
 		self:close()
 		if split_cmd then
@@ -349,7 +385,7 @@ function Session:open_file(node, split_cmd)
 
 	if self.kind == "replace" then
 		local win = self.win
-		self:close({ keep_window = true })
+		self:close({ keep_window = true, skip_restore_buf = true })
 		if vim.api.nvim_win_is_valid(win) then
 			vim.api.nvim_set_current_win(win)
 		end
@@ -402,18 +438,28 @@ function Session:save()
 	if #result.ops == 0 then
 		vim.api.nvim_set_option_value("modified", false, { buf = self.buf })
 		self.pending_diff = nil
+		if self.dirty_fs then
+			self.dirty_fs = false
+			self.search_backend:invalidate()
+			self:reload_all({ force = true })
+			return
+		end
 		self:refresh_decorations()
 		self:update_statusline()
 		return
 	end
 
 	local function run_execute()
+		if self.closed then
+			return
+		end
 		local ok, errs = executor.execute(result.ops)
 		if not ok then
 			vim.notify("sap.nvim 実行エラー:\n" .. table.concat(errs, "\n"), vim.log.levels.ERROR)
 		end
+		self.dirty_fs = false
 		self.search_backend:invalidate()
-		self:reload_all()
+		self:reload_all({ force = true })
 	end
 
 	local confirm_mode = config.get().fs.confirm
@@ -421,8 +467,13 @@ function Session:save()
 		or (confirm_mode == "destructive" and executor.has_destructive_ops(result.ops))
 
 	if need_confirm then
-		confirm.open(result.ops, self.root_path, function(accepted)
-			if accepted then
+		if self.cancel_confirm then
+			self.cancel_confirm()
+			self.cancel_confirm = nil
+		end
+		self.cancel_confirm = confirm.open(result.ops, self.root_path, function(accepted)
+			self.cancel_confirm = nil
+			if accepted and not self.closed then
 				run_execute()
 			end
 		end)
@@ -432,11 +483,17 @@ function Session:save()
 end
 
 --- 展開中の全ディレクトリ・Git ステータス・検索結果を再読み込みする。
-function Session:reload_all()
+---@param opts? { force?: boolean }
+function Session:reload_all(opts)
 	if self.closed then
 		return
 	end
-	local expanded_paths = collect_expanded_dirs(self.tree)
+	local force = opts and opts.force or false
+	local target_tree = self.tree
+	self.reload_gen = self.reload_gen + 1
+	local my_gen = self.reload_gen
+
+	local expanded_paths = collect_expanded_dirs(target_tree)
 	local pending = #expanded_paths
 	if pending == 0 then
 		return
@@ -444,12 +501,21 @@ function Session:reload_all()
 
 	local function on_one_done()
 		pending = pending - 1
-		if pending > 0 or self.closed then
+		if pending > 0 or self.closed or self.tree ~= target_tree or my_gen ~= self.reload_gen then
+			return
+		end
+		if not force and self:has_pending_changes() then
+			self.dirty_fs = true
 			return
 		end
 		if self.search_query ~= "" then
-			self.search_backend:query(self.search_query, function(matches, meta)
-				if self.closed then
+			local target_query = self.search_query
+			self.search_backend:query(target_query, function(matches, meta)
+				if self.closed or self.tree ~= target_tree or self.search_query ~= target_query then
+					return
+				end
+				if not force and self:has_pending_changes() then
+					self.dirty_fs = true
 					return
 				end
 				self.search_matches = matches
@@ -464,11 +530,17 @@ function Session:reload_all()
 	end
 
 	for _, dir_path in ipairs(expanded_paths) do
-		local dir_node = self.tree.by_path[dir_path]
+		local dir_node = target_tree.by_path[dir_path]
 		if dir_node then
 			scanner.scan_dir_async(dir_path, function(entries)
-				if not self.closed and entries then
-					self.tree:set_children(dir_node, entries)
+				if
+					not self.closed
+					and self.tree == target_tree
+					and my_gen == self.reload_gen
+					and target_tree.by_path[dir_path] == dir_node
+					and entries
+				then
+					target_tree:set_children(dir_node, entries)
 				end
 				on_one_done()
 			end)
@@ -485,8 +557,9 @@ function Session:refresh_git()
 	if self.closed or not config.get().status.git then
 		return
 	end
+	local target_tree = self.tree
 	self.git_tracker:refresh(function(status_map)
-		if self.closed then
+		if self.closed or self.tree ~= target_tree then
 			return
 		end
 		self.git_status = status_map
@@ -521,14 +594,24 @@ function Session:open_search()
 			self.search_query = vim.trim(query)
 			if self.search_query == "" then
 				self.search_matches = nil
+				-- インデックス作成中の遅延コールバックが古いクエリを再実行しないようバックエンド側も空にする。
+				self.search_backend:query("", function() end)
 				if self.prompt then
 					self.prompt:render_meta(nil)
 				end
-				self:redraw()
+				if not self:has_pending_changes() then
+					self:redraw()
+				end
 				return
 			end
-			self.search_backend:query(self.search_query, function(matches, meta)
-				if self.closed then
+			local requested = self.search_query
+			self.search_backend:query(requested, function(matches, meta)
+				if self.closed or self.search_query ~= requested then
+					return
+				end
+				-- 暫定結果の編集開始後に到着したインデックス完了通知で編集中バッファを潰さない。
+				if self:has_pending_changes() then
+					self.dirty_fs = true
 					return
 				end
 				self.search_matches = matches
@@ -568,6 +651,7 @@ function Session:clear_search()
 	local had_query = self.search_query ~= ""
 	self.search_query = ""
 	self.search_matches = nil
+	self.search_backend:query("", function() end)
 	if vim.api.nvim_win_is_valid(self.win) then
 		vim.api.nvim_set_current_win(self.win)
 	end
@@ -591,8 +675,20 @@ function Session:change_root(new_root)
 	if norm == self.root_path then
 		return
 	end
+
+	local entries, serr = scanner.scan_dir_sync(norm)
+	if not entries then
+		vim.notify(
+			string.format("sap.nvim: ディレクトリを開けません (%s): %s", norm, tostring(serr)),
+			vim.log.levels.ERROR
+		)
+		return
+	end
+
 	self.root_path = norm
 	self.tree = node_mod.new(norm)
+	self.reload_gen = self.reload_gen + 1
+	self.dirty_fs = false
 	self.search_backend:stop()
 	self.search_backend = search_mod.create(norm)
 	self.git_tracker:stop()
@@ -600,7 +696,6 @@ function Session:change_root(new_root)
 	self.git_status = {}
 	self:clear_search()
 
-	local entries = scanner.scan_dir_sync(norm) or {}
 	self.tree:set_children(self.tree.root, entries)
 	self:redraw({ clear_undo = true })
 	self:refresh_git()
@@ -656,8 +751,8 @@ function Session:show_help()
 	vim.keymap.set("n", "<Esc>", close_help, { buffer = buf, silent = true, nowait = true })
 end
 
---- セッションのリソース（augroup・タイマー・fs_event・外部プロセス・プロンプト・ウィンドウ）を完全に解放する。
----@param opts? { keep_window?: boolean }
+--- セッションのリソース（augroup・タイマー・fs_event・外部プロセス・確認フロート・プロンプト・ウィンドウ）を完全に解放する。
+---@param opts? { keep_window?: boolean, skip_restore_buf?: boolean }
 function Session:close(opts)
 	if self.closed then
 		return
@@ -668,6 +763,11 @@ function Session:close(opts)
 	end
 
 	pcall(vim.api.nvim_del_augroup_by_id, self.augroup)
+	if self.cancel_confirm then
+		local cancel = self.cancel_confirm
+		self.cancel_confirm = nil
+		pcall(cancel)
+	end
 	if self.diff_timer then
 		pcall(function()
 			self.diff_timer:stop()
@@ -691,10 +791,23 @@ function Session:close(opts)
 		self.prompt:close()
 		self.prompt = nil
 	end
-	if not (opts and opts.keep_window) and vim.api.nvim_win_is_valid(self.win) then
+
+	if self.kind == "replace" then
+		-- replace モードでは既存の編集ウィンドウを閉じず、元のバッファへ戻す。
+		if
+			not (opts and opts.skip_restore_buf)
+			and vim.api.nvim_win_is_valid(self.win)
+			and self.prev_buf
+			and vim.api.nvim_buf_is_valid(self.prev_buf)
+			and self.prev_buf ~= self.buf
+		then
+			pcall(vim.api.nvim_win_set_buf, self.win, self.prev_buf)
+		end
+	elseif not (opts and opts.keep_window) and vim.api.nvim_win_is_valid(self.win) then
 		-- 最後の 1 ウィンドウだった場合でもエラーにしないよう pcall で閉じる。
 		pcall(vim.api.nvim_win_close, self.win, true)
 	end
+
 	if vim.api.nvim_buf_is_valid(self.buf) then
 		pcall(vim.api.nvim_buf_delete, self.buf, { force = true })
 	end
@@ -757,6 +870,14 @@ function Session:_attach_events()
 	end
 	if km.refresh then
 		vim.keymap.set("n", km.refresh, function()
+			if self:has_pending_changes() then
+				vim.notify(
+					"sap.nvim: 未保存変更を先に :w または u で確定してください",
+					vim.log.levels.WARN
+				)
+				return
+			end
+			self.dirty_fs = false
 			self.search_backend:invalidate()
 			self:reload_all()
 		end, map_opts)
@@ -873,7 +994,7 @@ end
 
 --- 新しいエクスプローラセッションを開く。
 ---@param opts? { path?: string, kind?: "sidebar"|"float"|"replace" }
----@return SapSession
+---@return SapSession?
 function M.open(opts)
 	highlights.setup()
 	opts = opts or {}
@@ -889,10 +1010,20 @@ function M.open(opts)
 		active_session:close()
 	end
 
-	local prev_win = vim.api.nvim_get_current_win()
 	local raw_root = opts.path or vim.fn.getcwd()
 	local real_root = uv.fs_realpath(raw_root) or raw_root
 	local root_path = node_mod.normalize_path(real_root)
+	local entries, serr = scanner.scan_dir_sync(root_path)
+	if not entries then
+		vim.notify(
+			string.format("sap.nvim: ディレクトリを開けません (%s): %s", root_path, tostring(serr)),
+			vim.log.levels.ERROR
+		)
+		return nil
+	end
+
+	local prev_win = vim.api.nvim_get_current_win()
+	local prev_buf = vim.api.nvim_get_current_buf()
 	local cfg = config.get()
 	local kind = opts.kind or cfg.view.kind
 
@@ -923,6 +1054,7 @@ function M.open(opts)
 		buf = buf,
 		win = win,
 		prev_win = prev_win,
+		prev_buf = prev_buf,
 		tree = tree,
 		rows = {},
 		rows_by_id = {},
@@ -939,14 +1071,21 @@ function M.open(opts)
 		watcher = nil,
 		augroup = augroup,
 		diff_timer = nil,
+		cancel_confirm = nil,
+		reload_gen = 0,
+		dirty_fs = false,
 		rendering = false,
 		closed = false,
 	}, Session)
 
 	if cfg.status.watch then
 		session.watcher = watcher_mod.new(function()
-			if session.closed or session:has_pending_changes() then
-				-- 編集中に外部変更でバッファを上書きしないよう、未保存編集がある間はリロードを保留する。
+			if session.closed then
+				return
+			end
+			if session:has_pending_changes() then
+				-- 編集中に外部変更でバッファを上書きしないよう保留し、編集解消後に再読込する。
+				session.dirty_fs = true
 				return
 			end
 			session.search_backend:invalidate()
@@ -957,7 +1096,6 @@ function M.open(opts)
 	active_session = session
 	session:_attach_events()
 
-	local entries = scanner.scan_dir_sync(root_path) or {}
 	session.tree:set_children(session.tree.root, entries)
 	session:redraw({ clear_undo = true })
 	session:refresh_git()

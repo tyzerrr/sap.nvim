@@ -80,13 +80,13 @@ function Watcher:sync(dir_paths)
 		if not self.handles[p] then
 			local handle = uv.new_fs_event()
 			if handle then
-				local ok = pcall(handle.start, handle, p, {}, function(err)
+				local ok, start_res = pcall(handle.start, handle, p, {}, function(err)
 					if err or self.stopped then
 						return
 					end
 					self:_schedule_notify(p)
 				end)
-				if ok then
+				if ok and start_res ~= nil then
 					self.handles[p] = handle
 				else
 					pcall(function()

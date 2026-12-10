@@ -96,6 +96,10 @@ T["watcher: detects external file creation and cleans up on stop"] = function()
 		end, 3000)
 
 		expect.equality(#changed >= 1, true)
+		-- 存在しないパスはハンドル登録されないこと
+		w:sync({ dir, dir .. "/does_not_exist" })
+		expect.equality(w.handles[dir .. "/does_not_exist"], nil)
+
 		w:stop()
 		expect.equality(next(w.handles), nil)
 	end)

@@ -182,14 +182,8 @@ function Tracker:refresh(callback)
 		end
 	end
 
-	if self.checked_root then
-		if self.git_root then
-			run_status(self.git_root)
-		else
-			vim.schedule(function()
-				callback({})
-			end)
-		end
+	if self.git_root then
+		run_status(self.git_root)
 		return
 	end
 
@@ -199,15 +193,15 @@ function Tracker:refresh(callback)
 		self.root_path,
 		"rev-parse",
 		"--show-toplevel",
-	}, { text = true }, function(res)
+	}, { text = false }, function(res)
 		vim.schedule(function()
 			if my_gen ~= self.gen then
 				return
 			end
 			self.proc = nil
-			self.checked_root = true
 			if res.code == 0 and res.stdout then
-				local top = vim.trim(res.stdout)
+				-- 末尾の改行のみを取り除き、ディレクトリ名末尾の空白は保持する。
+				local top = res.stdout:gsub("\r?\n$", "")
 				if top ~= "" then
 					-- macOS の /var -> /private/var 差異を揃えるため realpath で正規化する。
 					local real = (vim.uv or vim.loop).fs_realpath(top) or top
