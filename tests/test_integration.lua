@@ -1,0 +1,260 @@
+local MiniTest = require("mini.test")
+local expect = MiniTest.expect
+local H = require("tests.helpers")
+
+local sap = require("sap")
+local render = require("sap.buffer.render")
+
+local T = MiniTest.new_set({
+	hooks = {
+		pre_case = function()
+			sap.close()
+			sap.setup({
+				fs = {
+					delete_to_trash = false,
+					confirm = "never",
+					lsp_rename = false,
+				},
+				status = {
+					watch = false,
+				},
+			})
+		end,
+		post_case = function()
+			sap.close()
+		end,
+	},
+})
+
+T["integration: open sidebar, expand dir, edit buffer (create + rename), and :w commits to disk"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, {
+			src = {
+				["alpha.lua"] = "return 'a'",
+			},
+			["README.md"] = "# hello",
+		})
+
+		local session = sap.open({ path = dir, kind = "sidebar" })
+		expect.equality(vim.api.nvim_win_is_valid(session.win), true)
+		expect.equality(vim.api.nvim_buf_is_valid(session.buf), true)
+
+		-- src ディレクトリを展開
+		local src_node = session.tree.by_path[dir .. "/src"]
+		session:toggle_dir(src_node)
+		H.wait_until(function()
+			return src_node.loaded and #session.rows == 3
+		end, 3000)
+
+		-- バッファを直接編集: alpha.lua を beta.lua にリネーム + src 配下に gamma.lua を新規作成
+		local lines = vim.api.nvim_buf_get_lines(session.buf, 0, -1, false)
+		lines[2] = lines[2]:gsub("alpha%.lua$", "beta.lua")
+		table.insert(lines, 3, "  gamma.lua")
+		vim.api.nvim_buf_set_lines(session.buf, 0, -1, false, lines)
+
+		-- :w 実行
+		session:save()
+		H.wait_until(function()
+			return H.exists(dir .. "/src/beta.lua") and H.exists(dir .. "/src/gamma.lua")
+		end, 3000)
+
+		expect.equality(H.exists(dir .. "/src/alpha.lua"), false)
+		expect.equality(H.read_file(dir .. "/src/beta.lua"), "return 'a'")
+		expect.equality(H.exists(dir .. "/src/gamma.lua"), true)
+
+		sap.close()
+		expect.equality(sap.current(), nil)
+	end)
+	H.rm_rf(dir)
+	if not ok then
+		error(err)
+	end
+end
+
+T["integration: live search filter + in-place buffer rename protects hidden files"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, {
+			lua = {
+				["matcher.lua"] = "match_code",
+				["other.lua"] = "must_not_be_deleted",
+			},
+			["untouched.txt"] = "safe_file",
+		})
+
+		local session = sap.open({ path = dir, kind = "float" })
+		session.search_query = "matcher"
+		local done = false
+		session.search_backend:query("matcher", function(matches, meta)
+			if not meta.indexing then
+				session.search_matches = matches
+				session:redraw()
+				done = true
+			end
+		end)
+		H.wait_until(function()
+			return done
+		end, 4000)
+
+		-- スリムツリーには lua/ と matcher.lua の 2 行だけが表示される
+		expect.equality(#session.rows, 2)
+		expect.equality(session.rows[2].node.name, "matcher.lua")
+
+		-- フィルタ表示のまま matcher.lua を fast_matcher.lua へリネームして保存
+		local lines = vim.api.nvim_buf_get_lines(session.buf, 0, -1, false)
+		lines[2] = lines[2]:gsub("matcher%.lua$", "fast_matcher.lua")
+		vim.api.nvim_buf_set_lines(session.buf, 0, -1, false, lines)
+		session:save()
+
+		H.wait_until(function()
+			return H.exists(dir .. "/lua/fast_matcher.lua")
+		end, 3000)
+
+		expect.equality(H.exists(dir .. "/lua/matcher.lua"), false)
+		expect.equality(H.read_file(dir .. "/lua/fast_matcher.lua"), "match_code")
+		-- フィルタで非表示だったファイルが一切消えていないことを検証
+		expect.equality(H.read_file(dir .. "/lua/other.lua"), "must_not_be_deleted")
+		expect.equality(H.read_file(dir .. "/untouched.txt"), "safe_file")
+	end)
+	H.rm_rf(dir)
+	if not ok then
+		error(err)
+	end
+end
+
+T["integration: git status colors and modified buffer badge render in tree"] = function()
+	local dir = H.create_tmpdir()
+	local file_buf = nil
+	local ok, err = pcall(function()
+		H.init_git_repo(dir)
+		H.populate(dir, {
+			["tracked.lua"] = "v1\n",
+		})
+		H.git(dir, { "add", "." })
+		H.git(dir, { "commit", "-m", "init" })
+		H.populate(dir, {
+			["tracked.lua"] = "v2\n",
+		})
+
+		-- tracked.lua を Neovim バッファとして開き未保存状態にする
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/tracked.lua"))
+		file_buf = vim.api.nvim_get_current_buf()
+		vim.api.nvim_buf_set_lines(file_buf, 0, 1, false, { "unsaved_change" })
+
+		local session = sap.open({ path = dir, kind = "sidebar" })
+		H.wait_until(function()
+			return session.git_status[dir .. "/tracked.lua"] == "M"
+		end, 4000)
+
+		local marks = vim.api.nvim_buf_get_extmarks(session.buf, render.NS, 0, -1, { details = true })
+		local has_git_modified = false
+		local has_buf_modified = false
+		for _, m in ipairs(marks) do
+			local d = m[4]
+			if d.hl_group == "SapGitModified" then
+				has_git_modified = true
+			end
+			if d.virt_text_pos == "eol" then
+				for _, chunk in ipairs(d.virt_text or {}) do
+					if chunk[2] == "SapBufModified" then
+						has_buf_modified = true
+					end
+				end
+			end
+		end
+
+		expect.equality(has_git_modified, true)
+		expect.equality(has_buf_modified, true)
+
+		sap.close()
+	end)
+	if file_buf and vim.api.nvim_buf_is_valid(file_buf) then
+		vim.api.nvim_buf_delete(file_buf, { force = true })
+	end
+	H.rm_rf(dir)
+	if not ok then
+		error(err)
+	end
+end
+
+T["integration: destructive confirm float cancels on n and applies on y"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		sap.setup({
+			fs = { delete_to_trash = false, confirm = "destructive", lsp_rename = false },
+			status = { watch = false, git = false },
+		})
+		H.populate(dir, {
+			["a.lua"] = "a",
+			["b.lua"] = "b",
+		})
+
+		local session = sap.open({ path = dir, kind = "sidebar" })
+		-- a.lua 行を削除して保存 -> Confirm Float が開く
+		local lines = vim.api.nvim_buf_get_lines(session.buf, 0, -1, false)
+		vim.api.nvim_buf_set_lines(session.buf, 0, -1, false, { lines[2] })
+		session:save()
+
+		-- Confirm Float がカレントウィンドウになっているので 'n' でキャンセル
+		local confirm_win = vim.api.nvim_get_current_win()
+		expect.no_equality(confirm_win, session.win)
+		vim.api.nvim_feedkeys("n", "x", false)
+		expect.equality(H.exists(dir .. "/a.lua"), true)
+
+		-- 再度保存して 'y' で承認すると実ファイルが削除される
+		session:save()
+		vim.api.nvim_feedkeys("y", "x", false)
+		H.wait_until(function()
+			return not H.exists(dir .. "/a.lua")
+		end, 3000)
+		expect.equality(H.exists(dir .. "/b.lua"), true)
+	end)
+	H.rm_rf(dir)
+	if not ok then
+		error(err)
+	end
+end
+
+T["integration: realtime pending diff highlights appear before :w and replace/toggle work"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, {
+			sub = { ["child.lua"] = "c" },
+			["orig.lua"] = "o",
+		})
+
+		local session = sap.open({ path = dir, kind = "replace" })
+		local lines = vim.api.nvim_buf_get_lines(session.buf, 0, -1, false)
+		lines[2] = lines[2]:gsub("orig%.lua$", "renamed.lua")
+		lines[3] = "brand_new.lua"
+		vim.api.nvim_buf_set_lines(session.buf, 0, -1, false, lines)
+		session:schedule_pending_diff()
+
+		H.wait_until(function()
+			return session.pending_diff ~= nil and #session.pending_diff.ops == 2
+		end, 2000)
+
+		local marks = vim.api.nvim_buf_get_extmarks(session.buf, render.NS, 0, -1, { details = true })
+		local has_rename_hl, has_create_hl = false, false
+		for _, m in ipairs(marks) do
+			if m[4].hl_group == "SapPendingRename" then
+				has_rename_hl = true
+			elseif m[4].hl_group == "SapPendingCreate" then
+				has_create_hl = true
+			end
+		end
+		expect.equality(has_rename_hl, true)
+		expect.equality(has_create_hl, true)
+
+		-- toggle で閉じられる
+		expect.equality(sap.toggle(), nil)
+		expect.equality(sap.current(), nil)
+	end)
+	H.rm_rf(dir)
+	if not ok then
+		error(err)
+	end
+end
+
+return T

@@ -1,0 +1,992 @@
+local config = require("sap.config")
+local node_mod = require("sap.tree.node")
+local scanner = require("sap.tree.scanner")
+local watcher_mod = require("sap.tree.watcher")
+local render = require("sap.buffer.render")
+local diff = require("sap.buffer.diff")
+local executor = require("sap.fs.executor")
+local confirm = require("sap.fs.confirm")
+local search_mod = require("sap.search")
+local prompt_mod = require("sap.search.prompt")
+local git_mod = require("sap.status.git")
+local highlights = require("sap.status.highlights")
+
+local M = {}
+
+local uv = vim.uv or vim.loop
+
+---@class SapSession
+---@field id integer
+---@field root_path string
+---@field kind "sidebar"|"float"|"replace"
+---@field buf integer
+---@field win integer
+---@field prev_win? integer
+---@field tree SapTree
+---@field rows SapRow[]
+---@field rows_by_id table<integer, SapRow>
+---@field snapshot SapSnapshot
+---@field show_hidden boolean
+---@field search_query string
+---@field search_matches? SapSearchMatch[]
+---@field search_backend SapLuaSearchBackend
+---@field prompt? SapPrompt
+---@field git_tracker SapGitTracker
+---@field git_status table<string, string>
+---@field buf_modified table<string, boolean>
+---@field pending_diff? SapDiffResult
+---@field watcher? SapWatcher
+---@field augroup integer
+---@field diff_timer? uv.uv_timer_t
+---@field rendering boolean
+---@field closed boolean
+local Session = {}
+Session.__index = Session
+
+local next_session_id = 1
+---@type SapSession?
+local active_session = nil
+
+--- Neovim 上で開かれている通常バッファのうち &modified=true の絶対パス集合を収集する。
+---@return table<string, boolean>
+local function collect_modified_buffers()
+	local map = {}
+	for _, b in ipairs(vim.api.nvim_list_bufs()) do
+		if vim.api.nvim_buf_is_loaded(b) and vim.api.nvim_get_option_value("buftype", { buf = b }) == "" then
+			if vim.api.nvim_get_option_value("modified", { buf = b }) then
+				local name = vim.api.nvim_buf_get_name(b)
+				if name ~= "" then
+					local real = uv.fs_realpath(name) or name
+					map[node_mod.normalize_path(real)] = true
+				end
+			end
+		end
+	end
+	return map
+end
+
+--- 指定ウィンドウの種別（sidebar / float / replace）でウィンドウを開く。
+---@param buf integer
+---@param kind "sidebar"|"float"|"replace"
+---@param root_path string
+---@return integer win
+local function open_window(buf, kind, root_path)
+	local cfg = config.get().view
+	local win
+	if kind == "float" then
+		local width = math.max(36, math.floor(vim.o.columns * (cfg.float.width or 0.7)))
+		local height = math.max(12, math.floor(vim.o.lines * (cfg.float.height or 0.75)))
+		win = vim.api.nvim_open_win(buf, true, {
+			relative = "editor",
+			width = width,
+			height = height,
+			row = math.floor((vim.o.lines - height) / 2),
+			col = math.floor((vim.o.columns - width) / 2),
+			style = "minimal",
+			border = cfg.float.border or "rounded",
+			title = " sap: " .. vim.fn.fnamemodify(root_path, ":~") .. " ",
+			title_pos = "left",
+		})
+	elseif kind == "replace" then
+		win = vim.api.nvim_get_current_win()
+		vim.api.nvim_win_set_buf(win, buf)
+	else
+		local cmd = cfg.position == "right" and ("botright " .. cfg.width .. "vsplit")
+			or ("topleft " .. cfg.width .. "vsplit")
+		vim.cmd(cmd)
+		win = vim.api.nvim_get_current_win()
+		vim.api.nvim_win_set_buf(win, buf)
+		vim.api.nvim_set_option_value("winfixwidth", true, { win = win, scope = "local" })
+	end
+
+	-- ウィンドウローカルオプションのみを設定して他ウィンドウへ影響させない。
+	vim.api.nvim_set_option_value("number", false, { win = win, scope = "local" })
+	vim.api.nvim_set_option_value("relativenumber", false, { win = win, scope = "local" })
+	vim.api.nvim_set_option_value("signcolumn", "no", { win = win, scope = "local" })
+	vim.api.nvim_set_option_value("foldcolumn", "0", { win = win, scope = "local" })
+	vim.api.nvim_set_option_value("wrap", false, { win = win, scope = "local" })
+	vim.api.nvim_set_option_value("cursorline", true, { win = win, scope = "local" })
+	return win
+end
+
+--- 展開中ディレクトリのパス一覧を収集する（FS Watcher 同期用）。
+---@param tree SapTree
+---@return string[]
+local function collect_expanded_dirs(tree)
+	local dirs = { tree.root_path }
+	local function walk(node)
+		if not node.children then
+			return
+		end
+		for _, child in ipairs(node.children) do
+			if node_mod.is_dir(child) and child.expanded then
+				dirs[#dirs + 1] = child.path
+				walk(child)
+			end
+		end
+	end
+	walk(tree.root)
+	return dirs
+end
+
+--- バッファ上の未保存操作があるかを返す。
+---@return boolean
+function Session:has_pending_changes()
+	if not vim.api.nvim_buf_is_valid(self.buf) then
+		return false
+	end
+	if self.pending_diff and #self.pending_diff.ops > 0 then
+		return true
+	end
+	return vim.api.nvim_get_option_value("modified", { buf = self.buf })
+end
+
+--- ステータスラインへ現在のモードと Pending 件数を反映する。
+function Session:update_statusline()
+	if not vim.api.nvim_win_is_valid(self.win) then
+		return
+	end
+	local short_root = vim.fn.fnamemodify(self.root_path, ":t")
+	if short_root == "" then
+		short_root = self.root_path
+	end
+
+	local parts = { " SAP ", short_root }
+	if self.search_query ~= "" then
+		parts[#parts + 1] = string.format("[/%s]", self.search_query)
+	end
+
+	if self.pending_diff and #self.pending_diff.ops > 0 then
+		local c, m, d = 0, 0, 0
+		for _, op in ipairs(self.pending_diff.ops) do
+			if op.type == "create" or op.type == "copy" then
+				c = c + 1
+			elseif op.type == "delete" then
+				d = d + 1
+			else
+				m = m + 1
+			end
+		end
+		parts[#parts + 1] = string.format("[+%d ~%d -%d]", c, m, d)
+	end
+
+	local sl = table.concat(parts, " ") .. " %= :w save · / search · g? help "
+	vim.api.nvim_set_option_value("statusline", sl, { win = self.win, scope = "local" })
+end
+
+--- 現在のツリーまたは検索結果からバッファを再描画し、スナップショットを更新する。
+---@param opts? { clear_undo?: boolean, keep_cursor_path?: string }
+function Session:redraw(opts)
+	if self.closed or not vim.api.nvim_buf_is_valid(self.buf) then
+		return
+	end
+
+	local keep_path = opts and opts.keep_cursor_path
+	if not keep_path and vim.api.nvim_win_is_valid(self.win) then
+		local node = self:node_at_cursor()
+		keep_path = node and node.path or nil
+	end
+
+	local is_filtered = self.search_query ~= ""
+	local rows
+	if is_filtered then
+		rows = self.tree:build_filtered_rows(self.search_matches or {})
+	else
+		rows = self.tree:visible_rows({ show_hidden = self.show_hidden })
+	end
+
+	self.rows = rows
+	self.rows_by_id = {}
+	local visible_ids = {}
+	for _, r in ipairs(rows) do
+		self.rows_by_id[r.node.id] = r
+		visible_ids[r.node.id] = true
+	end
+
+	self.snapshot = {
+		root_path = self.root_path,
+		visible_ids = visible_ids,
+		nodes_by_id = vim.tbl_extend("force", {}, self.tree.by_id),
+	}
+	self.pending_diff = nil
+
+	self.rendering = true
+	render.write_lines(self.buf, rows, { clear_undo = opts and opts.clear_undo })
+	self.rendering = false
+
+	self:refresh_decorations()
+	self:update_statusline()
+
+	if self.watcher then
+		self.watcher:sync(collect_expanded_dirs(self.tree))
+	end
+
+	-- カーソルを元のファイル行へ復元し、ファイル名先頭に合わせる。
+	if vim.api.nvim_win_is_valid(self.win) and #rows > 0 then
+		local target_lnum = 1
+		if keep_path then
+			for i, r in ipairs(rows) do
+				if r.node.path == keep_path then
+					target_lnum = i
+					break
+				end
+			end
+		end
+		local line = vim.api.nvim_buf_get_lines(self.buf, target_lnum - 1, target_lnum, false)[1] or ""
+		local _, _, name_col = render.parse_line_layout(line)
+		pcall(vim.api.nvim_win_set_cursor, self.win, { target_lnum, name_col })
+	end
+end
+
+--- バッファ実テキストを変更せず、extmark（罫線・アイコン・3層ハイライト）だけを再適用する。
+function Session:refresh_decorations()
+	if self.closed or not vim.api.nvim_buf_is_valid(self.buf) then
+		return
+	end
+	render.apply_decorations(self.buf, {
+		rows = self.rows,
+		rows_by_id = self.rows_by_id,
+		pending_by_line = self.pending_diff and self.pending_diff.pending_by_line or nil,
+		git_status = self.git_status,
+		buf_modified = self.buf_modified,
+		tree = self.tree,
+		is_filtered = self.search_query ~= "",
+	})
+end
+
+--- 編集中の差分をデバウンス計算し、リアルタイムで Pending ハイライトを更新する。
+function Session:schedule_pending_diff()
+	if self.closed or self.rendering then
+		return
+	end
+	if not self.diff_timer then
+		self.diff_timer = uv.new_timer()
+	end
+	self.diff_timer:stop()
+	self.diff_timer:start(50, 0, function()
+		vim.schedule(function()
+			if self.closed or not vim.api.nvim_buf_is_valid(self.buf) then
+				return
+			end
+			local lines = vim.api.nvim_buf_get_lines(self.buf, 0, -1, false)
+			self.pending_diff = diff.compute(self.snapshot, lines, config.get().view.indent_width)
+			self:refresh_decorations()
+			self:update_statusline()
+		end)
+	end)
+end
+
+--- カーソル行に対応するノードを返す（新規未保存行の場合は nil）。
+---@return SapNode?
+function Session:node_at_cursor()
+	if not vim.api.nvim_win_is_valid(self.win) or not vim.api.nvim_buf_is_valid(self.buf) then
+		return nil
+	end
+	local lnum = vim.api.nvim_win_get_cursor(self.win)[1]
+	local line = vim.api.nvim_buf_get_lines(self.buf, lnum - 1, lnum, false)[1]
+	if not line then
+		return nil
+	end
+	local _, id = render.parse_line_layout(line)
+	if id and self.tree.by_id[id] then
+		return self.tree.by_id[id]
+	end
+	return nil
+end
+
+--- ディレクトリの展開・折りたたみを切り替える。
+---@param node SapNode
+function Session:toggle_dir(node)
+	if not node_mod.is_dir(node) then
+		return
+	end
+	if self:has_pending_changes() then
+		vim.notify(
+			"sap.nvim: 未保存の変更があります。先に :w で確定するか u で取り消してください",
+			vim.log.levels.WARN
+		)
+		return
+	end
+	if node.expanded then
+		node.expanded = false
+		self:redraw({ keep_cursor_path = node.path })
+		return
+	end
+
+	node.expanded = true
+	if node.loaded then
+		self:redraw({ keep_cursor_path = node.path })
+	else
+		scanner.scan_dir_async(node.path, function(entries, err)
+			if self.closed then
+				return
+			end
+			if err or not entries then
+				node.expanded = false
+				vim.notify("sap.nvim: ディレクトリ読み込み失敗: " .. tostring(err), vim.log.levels.ERROR)
+				return
+			end
+			self.tree:set_children(node, entries)
+			self:redraw({ keep_cursor_path = node.path })
+		end)
+	end
+end
+
+--- ファイルを開く（サイドバー時は元の編集ウィンドウで開く）。
+---@param node SapNode
+---@param split_cmd? "split"|"vsplit"
+function Session:open_file(node, split_cmd)
+	local target_path = node.path
+	if self.kind == "float" then
+		self:close()
+		if split_cmd then
+			vim.cmd(split_cmd .. " " .. vim.fn.fnameescape(target_path))
+		else
+			vim.cmd("edit " .. vim.fn.fnameescape(target_path))
+		end
+		return
+	end
+
+	if self.kind == "replace" then
+		local win = self.win
+		self:close({ keep_window = true })
+		if vim.api.nvim_win_is_valid(win) then
+			vim.api.nvim_set_current_win(win)
+		end
+		if split_cmd then
+			vim.cmd(split_cmd .. " " .. vim.fn.fnameescape(target_path))
+		else
+			vim.cmd("edit " .. vim.fn.fnameescape(target_path))
+		end
+		return
+	end
+
+	-- sidebar: 元の編集ウィンドウがあればそこへ移動、なければ右へスプリットして開く
+	local target_win = self.prev_win
+	if not target_win or not vim.api.nvim_win_is_valid(target_win) or target_win == self.win then
+		for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+			local b = vim.api.nvim_win_get_buf(w)
+			local ft = vim.api.nvim_get_option_value("filetype", { buf = b })
+			if w ~= self.win and ft ~= "sap" and ft ~= "sap_prompt" then
+				target_win = w
+				break
+			end
+		end
+	end
+
+	if target_win and vim.api.nvim_win_is_valid(target_win) then
+		vim.api.nvim_set_current_win(target_win)
+		if split_cmd then
+			vim.cmd(split_cmd .. " " .. vim.fn.fnameescape(target_path))
+		else
+			vim.cmd("edit " .. vim.fn.fnameescape(target_path))
+		end
+	else
+		vim.cmd("rightbelow vsplit " .. vim.fn.fnameescape(target_path))
+	end
+end
+
+--- `:w` でバッファ上の変更を実ファイルシステムへ安全に反映する。
+function Session:save()
+	if self.closed or not vim.api.nvim_buf_is_valid(self.buf) then
+		return
+	end
+	local lines = vim.api.nvim_buf_get_lines(self.buf, 0, -1, false)
+	local result = diff.compute(self.snapshot, lines, config.get().view.indent_width)
+
+	if #result.errors > 0 then
+		vim.notify("sap.nvim 検証エラー:\n" .. table.concat(result.errors, "\n"), vim.log.levels.ERROR)
+		return
+	end
+
+	if #result.ops == 0 then
+		vim.api.nvim_set_option_value("modified", false, { buf = self.buf })
+		self.pending_diff = nil
+		self:refresh_decorations()
+		self:update_statusline()
+		return
+	end
+
+	local function run_execute()
+		local ok, errs = executor.execute(result.ops)
+		if not ok then
+			vim.notify("sap.nvim 実行エラー:\n" .. table.concat(errs, "\n"), vim.log.levels.ERROR)
+		end
+		self.search_backend:invalidate()
+		self:reload_all()
+	end
+
+	local confirm_mode = config.get().fs.confirm
+	local need_confirm = confirm_mode == "always"
+		or (confirm_mode == "destructive" and executor.has_destructive_ops(result.ops))
+
+	if need_confirm then
+		confirm.open(result.ops, self.root_path, function(accepted)
+			if accepted then
+				run_execute()
+			end
+		end)
+	else
+		run_execute()
+	end
+end
+
+--- 展開中の全ディレクトリ・Git ステータス・検索結果を再読み込みする。
+function Session:reload_all()
+	if self.closed then
+		return
+	end
+	local expanded_paths = collect_expanded_dirs(self.tree)
+	local pending = #expanded_paths
+	if pending == 0 then
+		return
+	end
+
+	local function on_one_done()
+		pending = pending - 1
+		if pending > 0 or self.closed then
+			return
+		end
+		if self.search_query ~= "" then
+			self.search_backend:query(self.search_query, function(matches, meta)
+				if self.closed then
+					return
+				end
+				self.search_matches = matches
+				if self.prompt then
+					self.prompt:render_meta(meta)
+				end
+				self:redraw({ clear_undo = true })
+			end)
+		else
+			self:redraw({ clear_undo = true })
+		end
+	end
+
+	for _, dir_path in ipairs(expanded_paths) do
+		local dir_node = self.tree.by_path[dir_path]
+		if dir_node then
+			scanner.scan_dir_async(dir_path, function(entries)
+				if not self.closed and entries then
+					self.tree:set_children(dir_node, entries)
+				end
+				on_one_done()
+			end)
+		else
+			on_one_done()
+		end
+	end
+
+	self:refresh_git()
+end
+
+--- 非同期で Git ステータスを更新し、装飾へ反映する。
+function Session:refresh_git()
+	if self.closed or not config.get().status.git then
+		return
+	end
+	self.git_tracker:refresh(function(status_map)
+		if self.closed then
+			return
+		end
+		self.git_status = status_map
+		self:refresh_decorations()
+	end)
+end
+
+--- ライブ検索プロンプトを開く（または再フォーカスする）。
+function Session:open_search()
+	if self.closed then
+		return
+	end
+	if self:has_pending_changes() then
+		vim.notify(
+			"sap.nvim: 検索前に未保存の変更を :w または u で確定してください",
+			vim.log.levels.WARN
+		)
+		return
+	end
+	if self.prompt and vim.api.nvim_win_is_valid(self.prompt.win) then
+		self.prompt:focus()
+		return
+	end
+
+	self.search_backend:ensure_index()
+	self.prompt = prompt_mod.open(self.win, {
+		initial = self.search_query,
+		on_change = function(query)
+			if self.closed then
+				return
+			end
+			self.search_query = vim.trim(query)
+			if self.search_query == "" then
+				self.search_matches = nil
+				if self.prompt then
+					self.prompt:render_meta(nil)
+				end
+				self:redraw()
+				return
+			end
+			self.search_backend:query(self.search_query, function(matches, meta)
+				if self.closed then
+					return
+				end
+				self.search_matches = matches
+				if self.prompt then
+					self.prompt:render_meta(meta)
+				end
+				self:redraw()
+			end)
+		end,
+		on_focus_tree = function()
+			if not self.closed and vim.api.nvim_win_is_valid(self.win) then
+				vim.api.nvim_set_current_win(self.win)
+			end
+		end,
+		on_clear = function()
+			self:clear_search()
+		end,
+	})
+end
+
+--- 検索プロンプトを閉じ、通常ツリー表示へ戻す。
+function Session:clear_search()
+	if self.closed then
+		return
+	end
+	if self:has_pending_changes() then
+		vim.notify(
+			"sap.nvim: フィルタ中の未保存変更を :w または u で確定してください",
+			vim.log.levels.WARN
+		)
+		return
+	end
+	if self.prompt then
+		self.prompt:close()
+		self.prompt = nil
+	end
+	local had_query = self.search_query ~= ""
+	self.search_query = ""
+	self.search_matches = nil
+	if vim.api.nvim_win_is_valid(self.win) then
+		vim.api.nvim_set_current_win(self.win)
+	end
+	if had_query then
+		self:redraw()
+	end
+end
+
+--- ルートディレクトリを別パス（親ディレクトリなど）へ切り替える。
+---@param new_root string
+function Session:change_root(new_root)
+	if self:has_pending_changes() then
+		vim.notify(
+			"sap.nvim: ルート移動前に未保存の変更を :w または u で確定してください",
+			vim.log.levels.WARN
+		)
+		return
+	end
+	local real = uv.fs_realpath(new_root) or new_root
+	local norm = node_mod.normalize_path(real)
+	if norm == self.root_path then
+		return
+	end
+	self.root_path = norm
+	self.tree = node_mod.new(norm)
+	self.search_backend:stop()
+	self.search_backend = search_mod.create(norm)
+	self.git_tracker:stop()
+	self.git_tracker = git_mod.new(norm)
+	self.git_status = {}
+	self:clear_search()
+
+	local entries = scanner.scan_dir_sync(norm) or {}
+	self.tree:set_children(self.tree.root, entries)
+	self:redraw({ clear_undo = true })
+	self:refresh_git()
+end
+
+--- ヘルプフロートを表示する。
+function Session:show_help()
+	local km = config.get().keymaps
+	local lines = {
+		" sap.nvim Keymaps & Editing",
+		" ──────────────────────────────────────────",
+		string.format(" %-10s Open file / Toggle directory", tostring(km.open)),
+		string.format(" %-10s Toggle directory expand", tostring(km.toggle_expand)),
+		string.format(" %-10s Live fuzzy search (fzf syntax)", tostring(km.search)),
+		string.format(" %-10s Clear search filter", tostring(km.clear_search)),
+		string.format(" %-10s Go to parent directory", tostring(km.parent)),
+		string.format(" %-10s Toggle hidden files", tostring(km.toggle_hidden)),
+		string.format(" %-10s Refresh tree / git / search", tostring(km.refresh)),
+		string.format(" %-10s Open in split / vsplit", tostring(km.open_split) .. " / " .. tostring(km.open_vsplit)),
+		string.format(" %-10s Close explorer", tostring(km.close)),
+		"",
+		" Buffer Editing (oil-style):",
+		"   cw / edit line   Rename file or directory",
+		"   o + filename     Create file (trailing / for dir)",
+		"   dd               Delete (or cut -> p to move)",
+		"   yy -> p          Copy file or directory",
+		"   >> / <<          Move into / out of directory",
+		"   :w               Apply all changes safely",
+	}
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_option_value("buftype", "nofile", { buf = buf })
+	vim.api.nvim_set_option_value("bufhidden", "wipe", { buf = buf })
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	vim.api.nvim_set_option_value("modifiable", false, { buf = buf })
+
+	local win = vim.api.nvim_open_win(buf, true, {
+		relative = "editor",
+		width = 50,
+		height = #lines,
+		row = math.floor((vim.o.lines - #lines) / 2),
+		col = math.floor((vim.o.columns - 50) / 2),
+		style = "minimal",
+		border = "rounded",
+		title = " sap.nvim Help ",
+		title_pos = "center",
+	})
+	local function close_help()
+		if vim.api.nvim_win_is_valid(win) then
+			vim.api.nvim_win_close(win, true)
+		end
+	end
+	vim.keymap.set("n", "q", close_help, { buffer = buf, silent = true, nowait = true })
+	vim.keymap.set("n", "<Esc>", close_help, { buffer = buf, silent = true, nowait = true })
+end
+
+--- セッションのリソース（augroup・タイマー・fs_event・外部プロセス・プロンプト・ウィンドウ）を完全に解放する。
+---@param opts? { keep_window?: boolean }
+function Session:close(opts)
+	if self.closed then
+		return
+	end
+	self.closed = true
+	if active_session == self then
+		active_session = nil
+	end
+
+	pcall(vim.api.nvim_del_augroup_by_id, self.augroup)
+	if self.diff_timer then
+		pcall(function()
+			self.diff_timer:stop()
+			if not self.diff_timer:is_closing() then
+				self.diff_timer:close()
+			end
+		end)
+		self.diff_timer = nil
+	end
+	if self.watcher then
+		self.watcher:stop()
+		self.watcher = nil
+	end
+	if self.search_backend then
+		self.search_backend:stop()
+	end
+	if self.git_tracker then
+		self.git_tracker:stop()
+	end
+	if self.prompt then
+		self.prompt:close()
+		self.prompt = nil
+	end
+	if not (opts and opts.keep_window) and vim.api.nvim_win_is_valid(self.win) then
+		-- 最後の 1 ウィンドウだった場合でもエラーにしないよう pcall で閉じる。
+		pcall(vim.api.nvim_win_close, self.win, true)
+	end
+	if vim.api.nvim_buf_is_valid(self.buf) then
+		pcall(vim.api.nvim_buf_delete, self.buf, { force = true })
+	end
+end
+
+--- バッファ固有のキーマップと autocmd を登録する。
+function Session:_attach_events()
+	local buf = self.buf
+	local km = config.get().keymaps
+	local map_opts = { buffer = buf, silent = true, nowait = true }
+
+	if km.open then
+		vim.keymap.set("n", km.open, function()
+			local node = self:node_at_cursor()
+			if not node then
+				return
+			end
+			if node_mod.is_dir(node) then
+				self:toggle_dir(node)
+			else
+				self:open_file(node)
+			end
+		end, map_opts)
+	end
+	if km.toggle_expand then
+		vim.keymap.set("n", km.toggle_expand, function()
+			local node = self:node_at_cursor()
+			if node and node_mod.is_dir(node) then
+				self:toggle_dir(node)
+			end
+		end, map_opts)
+	end
+	if km.close then
+		vim.keymap.set("n", km.close, function()
+			self:close()
+		end, map_opts)
+	end
+	if km.search then
+		vim.keymap.set("n", km.search, function()
+			self:open_search()
+		end, map_opts)
+	end
+	if km.clear_search then
+		vim.keymap.set("n", km.clear_search, function()
+			self:clear_search()
+		end, map_opts)
+	end
+	if km.toggle_hidden then
+		vim.keymap.set("n", km.toggle_hidden, function()
+			if self:has_pending_changes() then
+				vim.notify(
+					"sap.nvim: 未保存変更を先に :w または u で確定してください",
+					vim.log.levels.WARN
+				)
+				return
+			end
+			self.show_hidden = not self.show_hidden
+			self:redraw()
+		end, map_opts)
+	end
+	if km.refresh then
+		vim.keymap.set("n", km.refresh, function()
+			self.search_backend:invalidate()
+			self:reload_all()
+		end, map_opts)
+	end
+	if km.parent then
+		vim.keymap.set("n", km.parent, function()
+			local parent = vim.fn.fnamemodify(self.root_path, ":h")
+			if parent and parent ~= "" and parent ~= self.root_path then
+				self:change_root(parent)
+			end
+		end, map_opts)
+	end
+	if km.open_split then
+		vim.keymap.set("n", km.open_split, function()
+			local node = self:node_at_cursor()
+			if node and not node_mod.is_dir(node) then
+				self:open_file(node, "split")
+			end
+		end, map_opts)
+	end
+	if km.open_vsplit then
+		vim.keymap.set("n", km.open_vsplit, function()
+			local node = self:node_at_cursor()
+			if node and not node_mod.is_dir(node) then
+				self:open_file(node, "vsplit")
+			end
+		end, map_opts)
+	end
+	if km.help then
+		vim.keymap.set("n", km.help, function()
+			self:show_help()
+		end, map_opts)
+	end
+
+	-- :w による保存フック
+	vim.api.nvim_create_autocmd("BufWriteCmd", {
+		group = self.augroup,
+		buffer = buf,
+		callback = function()
+			self:save()
+		end,
+	})
+
+	-- 編集中のリアルタイム Pending ハイライト
+	vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+		group = self.augroup,
+		buffer = buf,
+		callback = function()
+			self:schedule_pending_diff()
+		end,
+	})
+
+	-- カーソルが Conceal された `/0001 ` 領域に乗った場合はファイル名先頭へ自然にスナップする。
+	vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+		group = self.augroup,
+		buffer = buf,
+		callback = function()
+			if not vim.api.nvim_win_is_valid(self.win) then
+				return
+			end
+			local mode = vim.api.nvim_get_mode().mode
+			if mode ~= "n" and mode ~= "i" then
+				return
+			end
+			local cur = vim.api.nvim_win_get_cursor(self.win)
+			local line = vim.api.nvim_buf_get_lines(buf, cur[1] - 1, cur[1], false)[1]
+			if not line then
+				return
+			end
+			local indent_len, id, name_col = render.parse_line_layout(line)
+			if id and cur[2] >= indent_len and cur[2] < name_col then
+				pcall(vim.api.nvim_win_set_cursor, self.win, { cur[1], name_col })
+			end
+		end,
+	})
+
+	-- Neovim 未保存バッファ状態（Layer 3）のリアルタイム追従。
+	-- BufModifiedSet は Neovim バージョンによって存在しないことがあるため存在確認してから登録する。
+	if config.get().status.buf_modified then
+		local function refresh_buf_modified(args)
+			if self.closed or (args and args.buf == self.buf) then
+				return
+			end
+			self.buf_modified = collect_modified_buffers()
+			self:refresh_decorations()
+		end
+
+		local mod_events = { "BufWritePost", "BufDelete", "TextChanged", "TextChangedI", "BufEnter" }
+		if vim.fn.exists("##BufModifiedSet") == 1 then
+			mod_events[#mod_events + 1] = "BufModifiedSet"
+		end
+		vim.api.nvim_create_autocmd(mod_events, {
+			group = self.augroup,
+			callback = refresh_buf_modified,
+		})
+		vim.api.nvim_create_autocmd("OptionSet", {
+			group = self.augroup,
+			pattern = "modified",
+			callback = refresh_buf_modified,
+		})
+	end
+
+	-- ウィンドウが外部コマンド（:q 等）で閉じられた場合も確実に後始末する。
+	vim.api.nvim_create_autocmd("WinClosed", {
+		group = self.augroup,
+		pattern = tostring(self.win),
+		callback = function()
+			vim.schedule(function()
+				self:close({ keep_window = true })
+			end)
+		end,
+	})
+end
+
+--- 新しいエクスプローラセッションを開く。
+---@param opts? { path?: string, kind?: "sidebar"|"float"|"replace" }
+---@return SapSession
+function M.open(opts)
+	highlights.setup()
+	opts = opts or {}
+
+	if active_session and not active_session.closed then
+		if vim.api.nvim_win_is_valid(active_session.win) then
+			vim.api.nvim_set_current_win(active_session.win)
+			if opts.path then
+				active_session:change_root(opts.path)
+			end
+			return active_session
+		end
+		active_session:close()
+	end
+
+	local prev_win = vim.api.nvim_get_current_win()
+	local raw_root = opts.path or vim.fn.getcwd()
+	local real_root = uv.fs_realpath(raw_root) or raw_root
+	local root_path = node_mod.normalize_path(real_root)
+	local cfg = config.get()
+	local kind = opts.kind or cfg.view.kind
+
+	local buf = vim.api.nvim_create_buf(false, true)
+	local sid = next_session_id
+	next_session_id = sid + 1
+
+	vim.api.nvim_buf_set_name(buf, "sap://" .. sid .. "/" .. root_path)
+	vim.api.nvim_set_option_value("buftype", "acwrite", { buf = buf })
+	vim.api.nvim_set_option_value("bufhidden", "wipe", { buf = buf })
+	vim.api.nvim_set_option_value("swapfile", false, { buf = buf })
+	vim.api.nvim_set_option_value("filetype", "sap", { buf = buf })
+	vim.api.nvim_set_option_value("shiftwidth", cfg.view.indent_width, { buf = buf })
+	vim.api.nvim_set_option_value("tabstop", cfg.view.indent_width, { buf = buf })
+	vim.api.nvim_set_option_value("expandtab", true, { buf = buf })
+
+	local win = open_window(buf, kind, root_path)
+	render.setup_conceal(win, buf)
+
+	local augroup = vim.api.nvim_create_augroup("SapSession_" .. sid, { clear = true })
+	local tree = node_mod.new(root_path)
+
+	---@type SapSession
+	local session = setmetatable({
+		id = sid,
+		root_path = root_path,
+		kind = kind,
+		buf = buf,
+		win = win,
+		prev_win = prev_win,
+		tree = tree,
+		rows = {},
+		rows_by_id = {},
+		snapshot = { root_path = root_path, visible_ids = {}, nodes_by_id = {} },
+		show_hidden = cfg.view.show_hidden,
+		search_query = "",
+		search_matches = nil,
+		search_backend = search_mod.create(root_path),
+		prompt = nil,
+		git_tracker = git_mod.new(root_path),
+		git_status = {},
+		buf_modified = collect_modified_buffers(),
+		pending_diff = nil,
+		watcher = nil,
+		augroup = augroup,
+		diff_timer = nil,
+		rendering = false,
+		closed = false,
+	}, Session)
+
+	if cfg.status.watch then
+		session.watcher = watcher_mod.new(function()
+			if session.closed or session:has_pending_changes() then
+				-- 編集中に外部変更でバッファを上書きしないよう、未保存編集がある間はリロードを保留する。
+				return
+			end
+			session.search_backend:invalidate()
+			session:reload_all()
+		end)
+	end
+
+	active_session = session
+	session:_attach_events()
+
+	local entries = scanner.scan_dir_sync(root_path) or {}
+	session.tree:set_children(session.tree.root, entries)
+	session:redraw({ clear_undo = true })
+	session:refresh_git()
+
+	return session
+end
+
+---@return SapSession?
+function M.current()
+	if active_session and not active_session.closed then
+		return active_session
+	end
+	return nil
+end
+
+function M.close()
+	if active_session then
+		active_session:close()
+	end
+end
+
+---@param opts? { path?: string, kind?: "sidebar"|"float"|"replace" }
+---@return SapSession?
+function M.toggle(opts)
+	if active_session and not active_session.closed then
+		active_session:close()
+		return nil
+	end
+	return M.open(opts)
+end
+
+return M
