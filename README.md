@@ -6,7 +6,7 @@ A Neovim file explorer that blends **`oil.nvim`'s buffer-based editing experienc
 
 ![sap.nvim demo: hierarchical tree with git/modified status, oil-style inline rename & create, live fuzzy search with in-place edit, and delete confirmation](assets/demo.gif)
 
-<sub>▶ [Higher-quality MP4 (200 KB, 32s)](assets/demo.mp4) · Tree expansion with Git/buffer status → inline rename &amp; create with live pending highlights (<code>:w</code>) → fast live fuzzy search &amp; in-place editing → safe delete confirmation float. Regenerate with <code>make demo</code>.</sub>
+<sub>▶ [Higher-quality MP4 (208 KB, 32s)](assets/demo.mp4) · Tree expansion with Git/buffer status → inline rename &amp; create with live pending highlights (<code>:w</code>) → fast live fuzzy search &amp; in-place editing → safe delete confirmation float. Regenerate with <code>make demo</code>.</sub>
 
 ## Features
 
