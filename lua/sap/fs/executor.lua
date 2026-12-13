@@ -306,33 +306,56 @@ function M.execute(ops, opts)
 	end
 
 	local moved_dir_dsts = {}
+	local move_srcs = {}
 	for _, m in ipairs(moves) do
+		move_srcs[#move_srcs + 1] = m.src_path
+		if m.orig_src_path and m.orig_src_path ~= m.src_path then
+			move_srcs[#move_srcs + 1] = m.orig_src_path
+		end
 		if m.is_dir then
 			moved_dir_dsts[#moved_dir_dsts + 1] = m.dst_path
 		end
 	end
 
-	local function depends_on_moved_dir(dst)
+	local function depends_on_move(dst)
 		for _, md in ipairs(moved_dir_dsts) do
 			if dst == md or is_descendant(dst, md) then
+				return true
+			end
+		end
+		for _, ms in ipairs(move_srcs) do
+			if dst == ms or is_descendant(dst, ms) then
 				return true
 			end
 		end
 		return false
 	end
 
-	local pre_creates, post_creates = {}, {}
+	local function collides_with_delete(dst)
+		for _, d in ipairs(deletes) do
+			if dst == d.src_path or (d.is_dir and is_descendant(dst, d.src_path)) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local pre_creates, post_creates, post_delete_creates = {}, {}, {}
 	for _, op in ipairs(creates) do
-		if depends_on_moved_dir(op.dst_path) then
+		if collides_with_delete(op.dst_path) then
+			post_delete_creates[#post_delete_creates + 1] = op
+		elseif depends_on_move(op.dst_path) then
 			post_creates[#post_creates + 1] = op
 		else
 			pre_creates[#pre_creates + 1] = op
 		end
 	end
 
-	local pre_copies, post_copies = {}, {}
+	local pre_copies, post_copies, post_delete_copies = {}, {}, {}
 	for _, op in ipairs(copies) do
-		if depends_on_moved_dir(op.dst_path) then
+		if collides_with_delete(op.dst_path) then
+			post_delete_copies[#post_delete_copies + 1] = op
+		elseif depends_on_move(op.dst_path) then
 			post_copies[#post_copies + 1] = op
 		else
 			pre_copies[#pre_copies + 1] = op
@@ -374,12 +397,49 @@ function M.execute(ops, opts)
 		end
 	end
 
-	-- 1. 親移動に依存しない Create / Copy を先に実行
+	-- 1. 親移動・削除に依存しない Create / Copy を先に実行
 	run_creates(pre_creates)
 	for _, op in ipairs(pre_copies) do
 		local ok, cerr = copy_recursive(op.src_path, op.dst_path)
 		if not ok then
 			errors[#errors + 1] = cerr or ("コピー失敗: " .. op.src_path)
+		end
+	end
+
+	-- 移動先と衝突する削除対象（例: a.lua を削除して b.lua -> a.lua にリネーム）を一時名へ退避し、
+	-- 移動が成功した場合のみ Step 4 で削除、失敗した場合は元の場所へ復元できるようにする。
+	local staged_deletes = {} -- delete_op -> stage_path
+	local del_stage_seq = 0
+	for _, d in ipairs(deletes) do
+		local collides_with_move_dst = false
+		for _, m in ipairs(moves) do
+			if m.dst_path == d.src_path or (d.is_dir and is_descendant(m.dst_path, d.src_path)) then
+				collides_with_move_dst = true
+				break
+			end
+		end
+		if collides_with_move_dst and path_exists(d.src_path) then
+			local parent = vim.fn.fnamemodify(d.src_path, ":h")
+			del_stage_seq = del_stage_seq + 1
+			local stage_path = string.format("%s/.sap-del-%d-%d", parent, uv.hrtime() % 1000000, del_stage_seq)
+			while path_exists(stage_path) do
+				del_stage_seq = del_stage_seq + 1
+				stage_path = string.format("%s/.sap-del-%d-%d", parent, uv.hrtime() % 1000000, del_stage_seq)
+			end
+			local ok_s, err_s = uv.fs_rename(d.src_path, stage_path)
+			if ok_s then
+				staged_deletes[d] = stage_path
+				-- 削除予定ディレクトリ配下から救出される Move があれば、退避先パスへ追従させる。
+				if d.is_dir then
+					for _, m in ipairs(moves) do
+						if is_descendant(m.src_path, d.src_path) then
+							m.src_path = stage_path .. m.src_path:sub(#d.src_path + 1)
+						end
+					end
+				end
+			else
+				errors[#errors + 1] = string.format("削除対象の退避失敗 (%s): %s", d.src_path, tostring(err_s))
+			end
 		end
 	end
 
@@ -463,20 +523,23 @@ function M.execute(ops, opts)
 		end
 	end
 
-	-- 3. 親移動の到着後に実行する Create / Copy
+	-- 3. 親移動の到着後に実行する Create / Copy（移動後の src パスを参照する）
 	run_creates(post_creates)
 	for _, op in ipairs(post_copies) do
-		local ok, cerr = copy_recursive(op.src_path, op.dst_path)
+		local copy_src = op.post_src_path or op.src_path
+		local ok, cerr = copy_recursive(copy_src, op.dst_path)
 		if not ok then
-			errors[#errors + 1] = cerr or ("コピー失敗: " .. op.src_path)
+			errors[#errors + 1] = cerr or ("コピー失敗: " .. copy_src)
 		end
 	end
 
-	-- 4. Delete（深い順で安全に削除。救出失敗した子を含む親や、衝突で移動失敗した移動先は保護する）
+	-- 4. Delete（深い順で安全に削除。救出失敗した子を含む親や、衝突で移動失敗した移動先は保護・復元する）
 	table.sort(deletes, function(a, b)
 		return path_depth(a.src_path) > path_depth(b.src_path)
 	end)
 	for _, op in ipairs(deletes) do
+		local stage_path = staged_deletes[op]
+		local actual_path = stage_path or op.src_path
 		local blocked_by_failed_rescue = false
 		if op.is_dir then
 			local check_root = op.orig_src_path or op.src_path
@@ -489,16 +552,32 @@ function M.execute(ops, opts)
 		end
 
 		if blocked_by_failed_rescue then
+			if stage_path and not path_exists(op.src_path) then
+				pcall(uv.fs_rename, stage_path, op.src_path)
+			end
 			errors[#errors + 1] = "配下ファイルの救出に失敗したためディレクトリ削除を中止しました: "
 				.. op.src_path
 		elseif failed_move_dsts[op.src_path] then
+			if stage_path and not path_exists(op.src_path) then
+				pcall(uv.fs_rename, stage_path, op.src_path)
+			end
 			errors[#errors + 1] = "衝突により移動が失敗したため削除を中止しました: "
 				.. op.src_path
 		else
-			local ok, derr = delete_path(op.src_path, use_trash)
+			local ok, derr = delete_path(actual_path, use_trash)
 			if not ok then
 				errors[#errors + 1] = derr or ("削除失敗: " .. op.src_path)
 			end
+		end
+	end
+
+	-- 5. 削除対象と同一パスへ新規作成・コピーする操作は削除完了後に実行する
+	run_creates(post_delete_creates)
+	for _, op in ipairs(post_delete_copies) do
+		local copy_src = op.post_src_path or op.src_path
+		local ok, cerr = copy_recursive(copy_src, op.dst_path)
+		if not ok then
+			errors[#errors + 1] = cerr or ("コピー失敗: " .. copy_src)
 		end
 	end
 
