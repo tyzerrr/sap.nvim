@@ -41,10 +41,12 @@ end
 ---@param lines string[]
 ---@param root_path string
 ---@param indent_width integer
+---@param opts? { nodes_by_id?: table<integer, SapNode> }
 ---@return SapParsedEntry[] entries, string[] errors
-function M.parse(lines, root_path, indent_width)
+function M.parse(lines, root_path, indent_width, opts)
 	local norm_root = node_mod.normalize_path(root_path)
 	local step = math.max(1, indent_width or 2)
+	local nodes_by_id = opts and opts.nodes_by_id or nil
 	local entries = {}
 	local errors = {}
 	local seen_targets = {}
@@ -67,8 +69,11 @@ function M.parse(lines, root_path, indent_width)
 					id
 				)
 			elseif effective_part ~= "" then
-				local is_dir = effective_part:sub(-1) == "/"
-				local clean_name = is_dir and effective_part:gsub("/+$", "") or effective_part
+				local existing_node = id and nodes_by_id and nodes_by_id[id] or nil
+				local has_trailing_slash = effective_part:sub(-1) == "/"
+				-- 既存ディレクトリノードは末尾 `/` をうっかり消してもディレクトリ扱い・親スタックを維持する。
+				local is_dir = has_trailing_slash or (existing_node ~= nil and node_mod.is_dir(existing_node))
+				local clean_name = has_trailing_slash and effective_part:gsub("/+$", "") or effective_part
 				local verr = validate_name(clean_name)
 				if verr then
 					errors[#errors + 1] = string.format("L%d: %s", lnum, verr)

@@ -74,7 +74,8 @@ end
 ---@param indent_width integer
 ---@return SapDiffResult
 function M.compute(snapshot, lines, indent_width)
-	local entries, errors = parser.parse(lines, snapshot.root_path, indent_width)
+	local entries, errors =
+		parser.parse(lines, snapshot.root_path, indent_width, { nodes_by_id = snapshot.nodes_by_id })
 	local ops = {}
 	local deleted_ops = {}
 	local pending_by_line = {}

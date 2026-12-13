@@ -957,6 +957,57 @@ function Session:_attach_events()
 		end,
 	})
 
+	-- Insert モードでファイル名先頭から `<BS>` を押しても Conceal ID (`/0001 `) を削らないようにする。
+	vim.keymap.set("i", "<BS>", function()
+		if not vim.api.nvim_win_is_valid(self.win) then
+			return "<BS>"
+		end
+		local cur = vim.api.nvim_win_get_cursor(self.win)
+		local line = vim.api.nvim_buf_get_lines(buf, cur[1] - 1, cur[1], false)[1] or ""
+		local indent_len, id, name_col = render.parse_line_layout(line)
+		if id and cur[2] > indent_len and cur[2] <= name_col then
+			return ""
+		end
+		return "<BS>"
+	end, { buffer = buf, expr = true, silent = true })
+
+	-- `cc` / `S` は行全体置換で Conceal ID を消してしまうため、ID 付き行ではファイル名部分だけを変更する。
+	local function change_name_preserving_id(fallback_key)
+		return function()
+			if not vim.api.nvim_win_is_valid(self.win) then
+				return
+			end
+			local cur = vim.api.nvim_win_get_cursor(self.win)
+			local line = vim.api.nvim_buf_get_lines(buf, cur[1] - 1, cur[1], false)[1] or ""
+			local _, id, name_col = render.parse_line_layout(line)
+			if not id then
+				vim.api.nvim_feedkeys(fallback_key, "n", false)
+				return
+			end
+			vim.api.nvim_buf_set_text(buf, cur[1] - 1, name_col, cur[1] - 1, #line, { "" })
+			pcall(vim.api.nvim_win_set_cursor, self.win, { cur[1], name_col })
+			vim.cmd("startinsert!")
+		end
+	end
+	vim.keymap.set("n", "cc", change_name_preserving_id("cc"), map_opts)
+	vim.keymap.set("n", "S", change_name_preserving_id("S"), map_opts)
+
+	-- `I` は ID 先頭の `/` ではなくファイル名先頭から挿入を開始する。
+	vim.keymap.set("n", "I", function()
+		if not vim.api.nvim_win_is_valid(self.win) then
+			return
+		end
+		local cur = vim.api.nvim_win_get_cursor(self.win)
+		local line = vim.api.nvim_buf_get_lines(buf, cur[1] - 1, cur[1], false)[1] or ""
+		local _, id, name_col = render.parse_line_layout(line)
+		if not id then
+			vim.api.nvim_feedkeys("I", "n", false)
+			return
+		end
+		pcall(vim.api.nvim_win_set_cursor, self.win, { cur[1], name_col })
+		vim.cmd("startinsert")
+	end, map_opts)
+
 	-- Neovim 未保存バッファ状態（Layer 3）のリアルタイム追従。
 	-- BufModifiedSet は Neovim バージョンによって存在しないことがあるため存在確認してから登録する。
 	if config.get().status.buf_modified then
