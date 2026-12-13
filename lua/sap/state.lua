@@ -224,7 +224,9 @@ function Session:redraw(opts)
 	self.pending_diff = nil
 
 	self.rendering = true
-	render.write_lines(self.buf, rows, { clear_undo = opts and opts.clear_undo })
+	-- スナップショットと undo 履歴の不整合（展開後に u を押すと配下全削除になる事故）を防ぐため、
+	-- 明示的に clear_undo = false とされない限り再描画時に undo 履歴を初期化する。
+	render.write_lines(self.buf, rows, { clear_undo = not opts or opts.clear_undo ~= false })
 	self.rendering = false
 
 	self:refresh_decorations()
@@ -283,6 +285,10 @@ function Session:schedule_pending_diff()
 			end
 			local lines = vim.api.nvim_buf_get_lines(self.buf, 0, -1, false)
 			self.pending_diff = diff.compute(self.snapshot, lines, config.get().view.indent_width)
+			-- 手動で元の名前へ戻すなどして実質差分・エラーが 0 になった場合は modified も下ろす。
+			if #self.pending_diff.ops == 0 and #self.pending_diff.errors == 0 then
+				vim.api.nvim_set_option_value("modified", false, { buf = self.buf })
+			end
 			self:refresh_decorations()
 			self:update_statusline()
 
@@ -452,17 +458,53 @@ function Session:save()
 		return
 	end
 
+	local function remap_expanded_paths(ops)
+		local dir_moves = {}
+		for _, op in ipairs(ops) do
+			if (op.type == "rename" or op.type == "move") and op.is_dir and op.orig_src_path and op.dst_path then
+				dir_moves[#dir_moves + 1] = { src = op.orig_src_path, dst = op.dst_path }
+			end
+		end
+		if #dir_moves == 0 then
+			return nil
+		end
+		table.sort(dir_moves, function(a, b)
+			return #a.src > #b.src
+		end)
+		local remapped = {}
+		for _, p in ipairs(collect_expanded_dirs(self.tree)) do
+			if p ~= self.root_path then
+				for _, dm in ipairs(dir_moves) do
+					if p == dm.src then
+						remapped[dm.dst] = true
+						break
+					elseif p:sub(1, #dm.src + 1) == dm.src .. "/" then
+						remapped[dm.dst .. p:sub(#dm.src + 1)] = true
+						break
+					end
+				end
+			end
+		end
+		return next(remapped) ~= nil and remapped or nil
+	end
+
 	local function run_execute()
 		if self.closed then
 			return
 		end
+		local expand_after = remap_expanded_paths(result.ops)
 		local ok, errs = executor.execute(result.ops)
 		if not ok then
 			vim.notify("sap.nvim 実行エラー:\n" .. table.concat(errs, "\n"), vim.log.levels.ERROR)
 		end
+		-- :wq / :x / :wa が BufWriteCmd 終了直後に modified を参照するため、同期的に解除しておく。
+		if vim.api.nvim_buf_is_valid(self.buf) then
+			vim.api.nvim_set_option_value("modified", false, { buf = self.buf })
+		end
+		self.pending_diff = nil
 		self.dirty_fs = false
 		self.search_backend:invalidate()
-		self:reload_all({ force = true })
+		self:reload_all({ force = true, expand_paths = expand_after })
 	end
 
 	local confirm_mode = config.get().fs.confirm
@@ -486,12 +528,13 @@ function Session:save()
 end
 
 --- 展開中の全ディレクトリ・Git ステータス・検索結果を再読み込みする。
----@param opts? { force?: boolean }
+---@param opts? { force?: boolean, expand_paths?: table<string, boolean> }
 function Session:reload_all(opts)
 	if self.closed then
 		return
 	end
 	local force = opts and opts.force or false
+	local expand_paths = opts and opts.expand_paths or nil
 	local target_tree = self.tree
 	self.reload_gen = self.reload_gen + 1
 	local my_gen = self.reload_gen
@@ -532,21 +575,37 @@ function Session:reload_all(opts)
 		end
 	end
 
+	local scanned = {}
+	local function scan_dir_node(dir_path, dir_node)
+		scanned[dir_path] = true
+		scanner.scan_dir_async(dir_path, function(entries)
+			if
+				not self.closed
+				and self.tree == target_tree
+				and my_gen == self.reload_gen
+				and target_tree.by_path[dir_path] == dir_node
+				and entries
+			then
+				target_tree:set_children(dir_node, entries)
+				-- リネームされた展開中ディレクトリがあれば、新パス側のノードを再展開してスキャンする。
+				if expand_paths and dir_node.children then
+					for _, child in ipairs(dir_node.children) do
+						if node_mod.is_dir(child) and expand_paths[child.path] and not scanned[child.path] then
+							child.expanded = true
+							pending = pending + 1
+							scan_dir_node(child.path, child)
+						end
+					end
+				end
+			end
+			on_one_done()
+		end)
+	end
+
 	for _, dir_path in ipairs(expanded_paths) do
 		local dir_node = target_tree.by_path[dir_path]
 		if dir_node then
-			scanner.scan_dir_async(dir_path, function(entries)
-				if
-					not self.closed
-					and self.tree == target_tree
-					and my_gen == self.reload_gen
-					and target_tree.by_path[dir_path] == dir_node
-					and entries
-				then
-					target_tree:set_children(dir_node, entries)
-				end
-				on_one_done()
-			end)
+			scan_dir_node(dir_path, dir_node)
 		else
 			on_one_done()
 		end
@@ -845,6 +904,13 @@ function Session:_attach_events()
 	end
 	if km.close then
 		vim.keymap.set("n", km.close, function()
+			if self:has_pending_changes() then
+				vim.notify(
+					"sap.nvim: 未保存の変更があります。:w で保存するか :e! / u で破棄してください（強制終了は :q!）",
+					vim.log.levels.WARN
+				)
+				return
+			end
 			self:close()
 		end, map_opts)
 	end
@@ -921,6 +987,20 @@ function Session:_attach_events()
 		buffer = buf,
 		callback = function()
 			self:save()
+		end,
+	})
+
+	-- :e! で未保存編集を破棄してツリーを再描画する
+	vim.api.nvim_create_autocmd("BufReadCmd", {
+		group = self.augroup,
+		buffer = buf,
+		callback = function()
+			if self.closed then
+				return
+			end
+			self.pending_diff = nil
+			self.dirty_fs = false
+			self:redraw({ clear_undo = true })
 		end,
 	})
 
