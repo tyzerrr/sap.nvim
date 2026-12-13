@@ -405,13 +405,28 @@ function Session:open_file(node, split_cmd)
 		return
 	end
 
-	-- sidebar: 元の編集ウィンドウがあればそこへ移動、なければサイドバーと反対側へスプリットして開く
-	local target_win = self.prev_win
-	if not target_win or not vim.api.nvim_win_is_valid(target_win) or target_win == self.win then
-		for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-			local b = vim.api.nvim_win_get_buf(w)
-			local ft = vim.api.nvim_get_option_value("filetype", { buf = b })
-			if w ~= self.win and ft ~= "sap" and ft ~= "sap_prompt" and ft ~= "sap_prompt_spacer" then
+	-- sidebar: 同一タブの通常編集ウィンドウ（フロート・sap 系を除外）があればそこへ移動、なければ反対側へスプリット
+	local cur_tab = vim.api.nvim_win_get_tabpage(self.win)
+	local function is_valid_edit_win(w)
+		if not w or w == self.win or not vim.api.nvim_win_is_valid(w) then
+			return false
+		end
+		if vim.api.nvim_win_get_tabpage(w) ~= cur_tab then
+			return false
+		end
+		local wcfg = vim.api.nvim_win_get_config(w)
+		if wcfg and wcfg.relative and wcfg.relative ~= "" then
+			return false
+		end
+		local b = vim.api.nvim_win_get_buf(w)
+		local ft = vim.api.nvim_get_option_value("filetype", { buf = b })
+		return ft ~= "sap" and ft ~= "sap_prompt" and ft ~= "sap_prompt_spacer"
+	end
+
+	local target_win = is_valid_edit_win(self.prev_win) and self.prev_win or nil
+	if not target_win then
+		for _, w in ipairs(vim.api.nvim_tabpage_list_wins(cur_tab)) do
+			if is_valid_edit_win(w) then
 				target_win = w
 				break
 			end
@@ -690,6 +705,15 @@ function Session:open_search()
 		end,
 		on_clear = function()
 			self:clear_search()
+		end,
+		on_external_close = function()
+			if self.closed then
+				return
+			end
+			self.prompt = nil
+			if not self:has_pending_changes() then
+				self:clear_search()
+			end
 		end,
 	})
 end
@@ -1142,6 +1166,7 @@ function M.open(opts)
 	end
 	local effective_path = opts.path
 
+	local reopen_active = false
 	if active_session and not active_session.closed then
 		if vim.api.nvim_win_is_valid(active_session.win) then
 			local want_kind = requested_kind or active_session.kind
@@ -1166,13 +1191,38 @@ function M.open(opts)
 				return active_session
 			end
 
+			-- サイドバーがタブ内唯一の通常ウィンドウの場合は、閉じてタブごと消滅させずに位置属性のみ切り替える。
+			if want_kind == "sidebar" and active_session.kind == "sidebar" then
+				local tab = vim.api.nvim_win_get_tabpage(active_session.win)
+				local regular_wins = 0
+				for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+					local wcfg = vim.api.nvim_win_get_config(w)
+					local is_float = wcfg and wcfg.relative and wcfg.relative ~= ""
+					local is_spacer = active_session.prompt and active_session.prompt.spacer_win == w
+					if not is_float and not is_spacer then
+						regular_wins = regular_wins + 1
+					end
+				end
+				if regular_wins <= 1 then
+					if effective_path then
+						active_session:change_root(effective_path)
+					end
+					active_session.position = want_position
+					vim.api.nvim_set_current_win(active_session.win)
+					return active_session
+				end
+			end
+
 			effective_path = effective_path or active_session.root_path
 			requested_kind = want_kind
 			requested_position = want_position
+			reopen_active = true
+		else
+			active_session:close()
 		end
-		active_session:close()
 	end
 
+	-- 既存セッションを閉じる前に新しいルートの存在・読み込み可能性を検証し、失敗時は既存セッションを保持する。
 	local raw_root = effective_path or vim.fn.getcwd()
 	local real_root = uv.fs_realpath(raw_root) or raw_root
 	local root_path = node_mod.normalize_path(real_root)
@@ -1183,6 +1233,10 @@ function M.open(opts)
 			vim.log.levels.ERROR
 		)
 		return nil
+	end
+
+	if reopen_active and active_session and not active_session.closed then
+		active_session:close()
 	end
 
 	local prev_win = vim.api.nvim_get_current_win()

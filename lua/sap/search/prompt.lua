@@ -204,7 +204,7 @@ function M.open(tree_win, opts)
 		})
 	end
 
-	-- `:close` 等で直接閉じられた場合もスペーサーと augroup を確実に後始末する。
+	-- `:close` 等で直接閉じられた場合もスペーサーと augroup を確実に後始末し、セッション側へ通知する。
 	local watch_wins = { tostring(win) }
 	if spacer_win then
 		watch_wins[#watch_wins + 1] = tostring(spacer_win)
@@ -215,7 +215,13 @@ function M.open(tree_win, opts)
 		once = true,
 		callback = function()
 			vim.schedule(function()
+				if self.closed then
+					return
+				end
 				self:close()
+				if opts.on_external_close then
+					opts.on_external_close()
+				end
 			end)
 		end,
 	})
