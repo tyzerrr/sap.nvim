@@ -195,6 +195,12 @@ function M.compute(snapshot, lines, indent_width)
 		end
 	end
 
+	-- 親移動後に実行される post_copies が正しい移動元パスを参照できるよう、各 ID の移動先も記録する。
+	local moved_by_id = {}
+	for _, item in ipairs(raw_moves) do
+		moved_by_id[item.node.id] = item.entry.target_path
+	end
+
 	-- Copy 操作: 親ディレクトリの再帰コピーが自動的に同じパスを生成する子は重複コピーしない。
 	for _, item in ipairs(copies) do
 		local node = item.node
@@ -212,9 +218,11 @@ function M.compute(snapshot, lines, indent_width)
 		end
 
 		if not covered_by_parent_copy then
+			local post_src = moved_by_id[node.id] or resolve_after_parent_moves(orig_path, moved_dirs, node.id)
 			ops[#ops + 1] = {
 				type = "copy",
 				src_path = orig_path,
+				post_src_path = post_src,
 				orig_src_path = orig_path,
 				dst_path = entry.target_path,
 				is_dir = node_mod.is_dir(node),
