@@ -12,16 +12,22 @@ function M.setup(opts)
 	return cfg
 end
 
----@param opts? { path?: string, kind?: "sidebar"|"float"|"replace", position?: "left"|"right" }
+---@param opts? { path?: string, kind?: "sidebar"|"float"|"replace", position?: "left"|"right", reveal?: string|boolean }
 ---@return SapSession?
 function M.open(opts)
 	return state.open(opts)
 end
 
----@param opts? { path?: string, kind?: "sidebar"|"float"|"replace", position?: "left"|"right" }
+---@param opts? { path?: string, kind?: "sidebar"|"float"|"replace", position?: "left"|"right", reveal?: string|boolean }
 ---@return SapSession?
 function M.toggle(opts)
 	return state.toggle(opts)
+end
+
+---@param filepath? string
+---@return SapSession?
+function M.reveal(filepath)
+	return state.reveal(filepath)
 end
 
 function M.close()
