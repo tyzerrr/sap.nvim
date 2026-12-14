@@ -110,6 +110,7 @@ require("sap").setup({
     position = "left", -- "left" (default) | "right"
     width = 38,
     show_hidden = false,
+    reveal_on_open = true, -- auto-expand and focus the currently edited file on open
     indent_width = 2,
     icons = true,
     float = {

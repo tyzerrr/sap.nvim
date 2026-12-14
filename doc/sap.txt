@@ -60,8 +60,10 @@ nodes outside the current filter are protected from deletion.
 
 Call `require("sap").setup(opts)` to customize view, fs, search, status, and
 keymaps options. In particular, set `view.position` to `"left"` (default) or
-`"right"` to control which side the sidebar docks to, or pass
-`{ position = "left" | "right" }` to `require("sap").open()` / `toggle()`.
+`"right"` to control which side the sidebar docks to, `view.reveal_on_open`
+(`true` by default) to auto-expand and focus the active buffer's file on open,
+or pass `{ position = "left" | "right", reveal = true | false | path }` to
+`require("sap").open()` / `toggle()` (or call `require("sap").reveal()`).
 See README.md for the full default schema.
 
 ==============================================================================
