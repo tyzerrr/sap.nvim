@@ -5,6 +5,7 @@ local M = {}
 ---@field position "left"|"right"
 ---@field width integer
 ---@field show_hidden boolean
+---@field reveal_on_open boolean
 ---@field indent_width integer
 ---@field icons boolean
 ---@field float { width: number, height: number, border: string }
@@ -57,6 +58,7 @@ M.defaults = {
 		position = "left",
 		width = 38,
 		show_hidden = false,
+		reveal_on_open = true,
 		indent_width = 2,
 		icons = true,
 		float = {

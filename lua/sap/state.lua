@@ -59,6 +59,49 @@ local function escape_statusline(s)
 	return (s:gsub("%%", "%%%%"))
 end
 
+--- 未保存の新規ファイルも含め、存在する最深の祖先を realpath で正規化したパスを返す。
+---@param path string
+---@return string
+local function resolve_path_realpath(path)
+	local real = uv.fs_realpath(path)
+	if real then
+		return node_mod.normalize_path(real)
+	end
+	local norm = node_mod.normalize_path(path)
+	local tail_parts = {}
+	local cur = norm
+	while cur ~= "" and cur ~= "/" do
+		local parent = vim.fn.fnamemodify(cur, ":h")
+		if parent == cur then
+			break
+		end
+		table.insert(tail_parts, 1, vim.fn.fnamemodify(cur, ":t"))
+		local real_parent = uv.fs_realpath(parent)
+		if real_parent then
+			return node_mod.normalize_path(node_mod.join_path(real_parent, table.concat(tail_parts, "/")))
+		end
+		cur = parent
+	end
+	return norm
+end
+
+--- 通常ファイルバッファの実パスを返す（無名・特殊バッファは nil）。
+---@param buf integer?
+---@return string?
+local function get_buf_filepath(buf)
+	if not buf or not vim.api.nvim_buf_is_valid(buf) then
+		return nil
+	end
+	if vim.api.nvim_get_option_value("buftype", { buf = buf }) ~= "" then
+		return nil
+	end
+	local name = vim.api.nvim_buf_get_name(buf)
+	if name == "" then
+		return nil
+	end
+	return resolve_path_realpath(name)
+end
+
 --- Neovim 上で開かれている通常バッファのうち &modified=true の絶対パス集合を収集する。
 ---@return table<string, boolean>
 local function collect_modified_buffers()
@@ -1150,14 +1193,97 @@ function Session:_attach_events()
 	})
 end
 
+--- 指定ファイル（または最も深い既存祖先ディレクトリ）まで親ディレクトリを展開し、カーソルをフォーカスする。
+---@param filepath string
+---@param opts? { redraw?: boolean }
+---@return string? focused_path
+function Session:reveal(filepath, opts)
+	if self.closed or not filepath or filepath == "" then
+		return nil
+	end
+	local target = resolve_path_realpath(filepath)
+	local root = self.root_path
+	local prefix = root == "/" and "/" or (root .. "/")
+	if target:sub(1, #prefix) ~= prefix or #target <= #prefix then
+		return nil
+	end
+
+	local rel = target:sub(#prefix + 1)
+	local parts = vim.split(rel, "/", { plain = true, trimempty = true })
+	if #parts == 0 then
+		return nil
+	end
+
+	-- 対象パスまたは祖先ディレクトリに隠しエントリが含まれる場合は表示を有効化して見つけられるようにする。
+	for _, part in ipairs(parts) do
+		if node_mod.is_hidden(part) then
+			self.show_hidden = true
+			break
+		end
+	end
+
+	local cur_node = self.tree.root
+	local deepest_path = nil
+	for idx, part in ipairs(parts) do
+		local next_path = node_mod.join_path(cur_node.path, part)
+		local child = self.tree.by_path[next_path]
+		if not child then
+			break
+		end
+		deepest_path = child.path
+		local is_last = (idx == #parts)
+		if not is_last and node_mod.is_dir(child) then
+			child.expanded = true
+			if not child.loaded then
+				local entries = scanner.scan_dir_sync(child.path)
+				if entries then
+					self.tree:set_children(child, entries)
+				else
+					break
+				end
+			end
+			cur_node = child
+		else
+			break
+		end
+	end
+
+	if not deepest_path then
+		return nil
+	end
+
+	if not opts or opts.redraw ~= false then
+		self:redraw({ clear_undo = true, keep_cursor_path = deepest_path })
+		if vim.api.nvim_win_is_valid(self.win) then
+			local lnum = vim.api.nvim_win_get_cursor(self.win)[1]
+			if lnum > 1 then
+				pcall(vim.api.nvim_win_call, self.win, function()
+					vim.cmd("normal! zz")
+				end)
+			end
+		end
+	end
+
+	return deepest_path
+end
+
 --- 新しいエクスプローラセッションを開く。
----@param opts? { path?: string, kind?: "sidebar"|"float"|"replace", position?: "left"|"right" }
+---@param opts? { path?: string, kind?: "sidebar"|"float"|"replace", position?: "left"|"right", reveal?: string|boolean }
 ---@return SapSession?
 function M.open(opts)
 	highlights.setup()
 	opts = opts or {}
 
 	local cfg = config.get()
+	local source_win = vim.api.nvim_get_current_win()
+	local source_buf = vim.api.nvim_get_current_buf()
+	local reveal_target = nil
+	if type(opts.reveal) == "string" then
+		reveal_target = opts.reveal
+	elseif opts.reveal ~= false and (opts.reveal == true or cfg.view.reveal_on_open) then
+		reveal_target = get_buf_filepath(source_buf)
+	end
+
 	local requested_position = opts.position ~= nil and config.normalize_position(opts.position) or nil
 	local requested_kind = opts.kind
 	-- position を明示した呼び出しはサイドバー配置を意図するため、kind 未指定時は sidebar とみなす。
@@ -1175,9 +1301,22 @@ function M.open(opts)
 				or (want_kind == "sidebar" and want_position ~= active_session.position)
 
 			if not layout_changed then
+				if
+					source_win ~= active_session.win
+					and vim.api.nvim_win_is_valid(source_win)
+					and vim.api.nvim_win_get_tabpage(source_win) == vim.api.nvim_win_get_tabpage(active_session.win)
+				then
+					local wcfg = vim.api.nvim_win_get_config(source_win)
+					if not (wcfg and wcfg.relative and wcfg.relative ~= "") then
+						active_session.prev_win = source_win
+					end
+				end
 				vim.api.nvim_set_current_win(active_session.win)
 				if effective_path then
 					active_session:change_root(effective_path)
+				end
+				if reveal_target and not active_session:has_pending_changes() and active_session.search_query == "" then
+					active_session:reveal(reveal_target)
 				end
 				return active_session
 			end
@@ -1315,7 +1454,16 @@ function M.open(opts)
 	session:_attach_events()
 
 	session.tree:set_children(session.tree.root, entries)
-	session:redraw({ clear_undo = true })
+	local revealed_path = reveal_target and session:reveal(reveal_target, { redraw = false }) or nil
+	session:redraw({ clear_undo = true, keep_cursor_path = revealed_path })
+	if revealed_path and vim.api.nvim_win_is_valid(session.win) then
+		local lnum = vim.api.nvim_win_get_cursor(session.win)[1]
+		if lnum > 1 then
+			pcall(vim.api.nvim_win_call, session.win, function()
+				vim.cmd("normal! zz")
+			end)
+		end
+	end
 	session:refresh_git()
 
 	return session
@@ -1335,7 +1483,7 @@ function M.close()
 	end
 end
 
----@param opts? { path?: string, kind?: "sidebar"|"float"|"replace", position?: "left"|"right" }
+---@param opts? { path?: string, kind?: "sidebar"|"float"|"replace", position?: "left"|"right", reveal?: string|boolean }
 ---@return SapSession?
 function M.toggle(opts)
 	if active_session and not active_session.closed then
@@ -1343,6 +1491,20 @@ function M.toggle(opts)
 		return nil
 	end
 	return M.open(opts)
+end
+
+---@param filepath? string
+---@return SapSession?
+function M.reveal(filepath)
+	local target = filepath or get_buf_filepath(vim.api.nvim_get_current_buf())
+	if active_session and not active_session.closed and vim.api.nvim_win_is_valid(active_session.win) then
+		vim.api.nvim_set_current_win(active_session.win)
+		if target and not active_session:has_pending_changes() and active_session.search_query == "" then
+			active_session:reveal(target)
+		end
+		return active_session
+	end
+	return M.open({ reveal = target or true })
 end
 
 return M
