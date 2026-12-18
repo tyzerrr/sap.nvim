@@ -64,6 +64,12 @@ keymaps options. In particular, set `view.position` to `"left"` (default) or
 (`true` by default) to auto-expand and focus the active buffer's file on open,
 or pass `{ position = "left" | "right", reveal = true | false | path }` to
 `require("sap").open()` / `toggle()` (or call `require("sap").reveal()`).
+When the current window does not show a regular file (e.g. a diff tool's file
+tree or base-revision window), the file in the previous window, or else in
+another window of the current tab, is revealed instead. A file opened through
+a symlink is revealed at the link's position in the tree. If the explorer is
+open in another tabpage, `open()` / `toggle()` / `reveal()` move it to the
+current tabpage instead of jumping to or closing it there.
 See README.md for the full default schema.
 
 ==============================================================================
