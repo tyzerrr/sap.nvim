@@ -85,7 +85,20 @@ local function resolve_path_realpath(path)
 	return norm
 end
 
---- 通常ファイルバッファの実パスを返す（無名・特殊バッファは nil）。
+--- root 配下なら root からの相対パスを返す。
+---@param path string
+---@param root string
+---@return string?
+local function relative_to_root(path, root)
+	local prefix = root == "/" and "/" or (root .. "/")
+	if path:sub(1, #prefix) ~= prefix or #path <= #prefix then
+		return nil
+	end
+	return path:sub(#prefix + 1)
+end
+
+--- 通常ファイルバッファの絶対パスを返す（無名・特殊バッファは nil）。
+--- symlink 経由で開かれた位置をツリー上で再現できるよう、ここでは実体パスへ解決しない。
 ---@param buf integer?
 ---@return string?
 local function get_buf_filepath(buf)
@@ -99,7 +112,47 @@ local function get_buf_filepath(buf)
 	if name == "" then
 		return nil
 	end
-	return resolve_path_realpath(name)
+	return node_mod.normalize_path(vim.fn.fnamemodify(name, ":p"))
+end
+
+---@param win integer
+---@return boolean
+local function is_float_win(win)
+	local wcfg = vim.api.nvim_win_get_config(win)
+	return wcfg ~= nil and wcfg.relative ~= nil and wcfg.relative ~= ""
+end
+
+--- 開く/reveal 時にフォーカスすべきファイルを、カレントタブの窓から決める。
+--- agent-review のツリー窓・BASE 窓のようなファイルでない窓から呼ばれても、
+--- 同じタブで編集中のファイルへフォーカスできるよう直前の窓 → タブ内の窓の順に探す。
+---@return string?
+local function find_current_filepath()
+	local cur_win = vim.api.nvim_get_current_win()
+	local cur_buf = vim.api.nvim_win_get_buf(cur_win)
+	-- sap 自身（ツリー・検索プロンプト）から呼ばれた場合に別窓のファイルへカーソルを奪われないようにする。
+	if vim.startswith(vim.api.nvim_get_option_value("filetype", { buf = cur_buf }), "sap") then
+		return nil
+	end
+	local path = get_buf_filepath(cur_buf)
+	if path then
+		return path
+	end
+
+	local candidates = {}
+	local alt_win = vim.fn.win_getid(vim.fn.winnr("#"))
+	if alt_win ~= 0 then
+		candidates[#candidates + 1] = alt_win
+	end
+	vim.list_extend(candidates, vim.api.nvim_tabpage_list_wins(0))
+	for _, win in ipairs(candidates) do
+		if win ~= cur_win and not is_float_win(win) then
+			local p = get_buf_filepath(vim.api.nvim_win_get_buf(win))
+			if p then
+				return p
+			end
+		end
+	end
+	return nil
 end
 
 --- Neovim 上で開かれている通常バッファのうち &modified=true の絶対パス集合を収集する。
@@ -1193,6 +1246,61 @@ function Session:_attach_events()
 	})
 end
 
+--- root 外の実体パスを、ツリー内の symlink ディレクトリ経由のパスへ逆引きする。
+--- Neovim はバッファ名のディレクトリ部分の symlink を解決してしまうため、
+--- 読み込み済みのリンクノードの実体と前方一致するかで元の位置を推定する。
+---@param real_path string
+---@return string?
+function Session:_rel_via_dir_link(real_path)
+	local best_rel, best_len = nil, -1
+	for path, node in pairs(self.tree.by_path) do
+		if node.type == "link" and node.link_target_type == "directory" then
+			local link_real = uv.fs_realpath(path)
+			local suffix = link_real and relative_to_root(real_path, node_mod.normalize_path(link_real))
+			local link_rel = relative_to_root(path, self.root_path)
+			-- 入れ子のリンクがある場合は最も深い（実体パスが長い）リンクを優先する。
+			if suffix and link_rel and #link_real > best_len then
+				best_rel, best_len = link_rel .. "/" .. suffix, #link_real
+			end
+		end
+	end
+	return best_rel
+end
+
+--- 開かれたファイルパスを、ツリー上の root からの相対パスへ対応付ける。
+--- symlink ファイルはリンク自体を見せたいため、まず末尾要素を解決せずに試し、
+--- 見つからなければ完全に解決したパス、ツリー内の symlink ディレクトリ経由の順に試す。
+---@param filepath string
+---@return string?
+function Session:_relative_path_in_tree(filepath)
+	local abs = node_mod.normalize_path(vim.fn.fnamemodify(filepath, ":p"))
+	local parent_real = resolve_path_realpath(vim.fn.fnamemodify(abs, ":h"))
+	local full_real = resolve_path_realpath(abs)
+	local candidates = {
+		function()
+			return relative_to_root(node_mod.join_path(parent_real, vim.fn.fnamemodify(abs, ":t")), self.root_path)
+		end,
+		function()
+			return relative_to_root(full_real, self.root_path)
+		end,
+		function()
+			return self:_rel_via_dir_link(full_real)
+		end,
+	}
+	-- どの候補も実在しない（未保存の新規ファイル等）場合は、最初の候補で最深の既存祖先まで辿る。
+	local fallback = nil
+	for _, candidate in ipairs(candidates) do
+		local rel = candidate()
+		if rel then
+			if uv.fs_lstat(node_mod.join_path(self.root_path, rel)) then
+				return rel
+			end
+			fallback = fallback or rel
+		end
+	end
+	return fallback
+end
+
 --- 指定ファイル（または最も深い既存祖先ディレクトリ）まで親ディレクトリを展開し、カーソルをフォーカスする。
 ---@param filepath string
 ---@param opts? { redraw?: boolean }
@@ -1201,14 +1309,10 @@ function Session:reveal(filepath, opts)
 	if self.closed or not filepath or filepath == "" then
 		return nil
 	end
-	local target = resolve_path_realpath(filepath)
-	local root = self.root_path
-	local prefix = root == "/" and "/" or (root .. "/")
-	if target:sub(1, #prefix) ~= prefix or #target <= #prefix then
+	local rel = self:_relative_path_in_tree(filepath)
+	if not rel then
 		return nil
 	end
-
-	local rel = target:sub(#prefix + 1)
 	local parts = vim.split(rel, "/", { plain = true, trimempty = true })
 	if #parts == 0 then
 		return nil
@@ -1276,12 +1380,11 @@ function M.open(opts)
 
 	local cfg = config.get()
 	local source_win = vim.api.nvim_get_current_win()
-	local source_buf = vim.api.nvim_get_current_buf()
 	local reveal_target = nil
 	if type(opts.reveal) == "string" then
 		reveal_target = opts.reveal
 	elseif opts.reveal ~= false and (opts.reveal == true or cfg.view.reveal_on_open) then
-		reveal_target = get_buf_filepath(source_buf)
+		reveal_target = find_current_filepath()
 	end
 
 	local requested_position = opts.position ~= nil and config.normalize_position(opts.position) or nil
@@ -1297,19 +1400,15 @@ function M.open(opts)
 		if vim.api.nvim_win_is_valid(active_session.win) then
 			local want_kind = requested_kind or active_session.kind
 			local want_position = requested_position or active_session.position
-			local layout_changed = want_kind ~= active_session.kind
+			-- 別タブで開いている場合はそのタブへ飛ばさず、呼び出したタブへ開き直す。
+			local in_other_tab = vim.api.nvim_win_get_tabpage(active_session.win) ~= vim.api.nvim_get_current_tabpage()
+			local layout_changed = in_other_tab
+				or want_kind ~= active_session.kind
 				or (want_kind == "sidebar" and want_position ~= active_session.position)
 
 			if not layout_changed then
-				if
-					source_win ~= active_session.win
-					and vim.api.nvim_win_is_valid(source_win)
-					and vim.api.nvim_win_get_tabpage(source_win) == vim.api.nvim_win_get_tabpage(active_session.win)
-				then
-					local wcfg = vim.api.nvim_win_get_config(source_win)
-					if not (wcfg and wcfg.relative and wcfg.relative ~= "") then
-						active_session.prev_win = source_win
-					end
+				if source_win ~= active_session.win and not is_float_win(source_win) then
+					active_session.prev_win = source_win
 				end
 				vim.api.nvim_set_current_win(active_session.win)
 				if effective_path then
@@ -1331,7 +1430,7 @@ function M.open(opts)
 			end
 
 			-- サイドバーがタブ内唯一の通常ウィンドウの場合は、閉じてタブごと消滅させずに位置属性のみ切り替える。
-			if want_kind == "sidebar" and active_session.kind == "sidebar" then
+			if not in_other_tab and want_kind == "sidebar" and active_session.kind == "sidebar" then
 				local tab = vim.api.nvim_win_get_tabpage(active_session.win)
 				local regular_wins = 0
 				for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
@@ -1469,6 +1568,15 @@ function M.open(opts)
 	return session
 end
 
+--- 別タブの sap を閉じるだけで終わらないよう、toggle/reveal はカレントタブ上のセッションだけを対象にする。
+---@return boolean
+local function active_session_in_current_tab()
+	return active_session ~= nil
+		and not active_session.closed
+		and vim.api.nvim_win_is_valid(active_session.win)
+		and vim.api.nvim_win_get_tabpage(active_session.win) == vim.api.nvim_get_current_tabpage()
+end
+
 ---@return SapSession?
 function M.current()
 	if active_session and not active_session.closed then
@@ -1486,7 +1594,7 @@ end
 ---@param opts? { path?: string, kind?: "sidebar"|"float"|"replace", position?: "left"|"right", reveal?: string|boolean }
 ---@return SapSession?
 function M.toggle(opts)
-	if active_session and not active_session.closed then
+	if active_session_in_current_tab() then
 		active_session:close()
 		return nil
 	end
@@ -1496,8 +1604,8 @@ end
 ---@param filepath? string
 ---@return SapSession?
 function M.reveal(filepath)
-	local target = filepath or get_buf_filepath(vim.api.nvim_get_current_buf())
-	if active_session and not active_session.closed and vim.api.nvim_win_is_valid(active_session.win) then
+	local target = filepath or find_current_filepath()
+	if active_session_in_current_tab() then
 		vim.api.nvim_set_current_win(active_session.win)
 		if target and not active_session:has_pending_changes() and active_session.search_query == "" then
 			active_session:reveal(target)
