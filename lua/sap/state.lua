@@ -1269,19 +1269,23 @@ end
 
 --- 開かれたファイルパスを、ツリー上の root からの相対パスへ対応付ける。
 --- symlink ファイルはリンク自体を見せたいため、まず末尾要素を解決せずに試し、
---- 見つからなければ完全に解決したパス、ツリー内の symlink ディレクトリ経由の順に試す。
+--- 見つからなければ完全に解決したパス、ツリー内の symlink ディレクトリ経由（同じ順）で試す。
 ---@param filepath string
 ---@return string?
 function Session:_relative_path_in_tree(filepath)
 	local abs = node_mod.normalize_path(vim.fn.fnamemodify(filepath, ":p"))
 	local parent_real = resolve_path_realpath(vim.fn.fnamemodify(abs, ":h"))
+	local link_kept = node_mod.join_path(parent_real, vim.fn.fnamemodify(abs, ":t"))
 	local full_real = resolve_path_realpath(abs)
 	local candidates = {
 		function()
-			return relative_to_root(node_mod.join_path(parent_real, vim.fn.fnamemodify(abs, ":t")), self.root_path)
+			return relative_to_root(link_kept, self.root_path)
 		end,
 		function()
 			return relative_to_root(full_real, self.root_path)
+		end,
+		function()
+			return self:_rel_via_dir_link(link_kept)
 		end,
 		function()
 			return self:_rel_via_dir_link(full_real)
@@ -1331,6 +1335,14 @@ function Session:reveal(filepath, opts)
 	for idx, part in ipairs(parts) do
 		local next_path = node_mod.join_path(cur_node.path, part)
 		local child = self.tree.by_path[next_path]
+		-- 折り畳み中のディレクトリは監視が外れるため、nvim 外で作られたファイルがキャッシュに無いことがある。
+		if not child and cur_node.loaded then
+			local entries = scanner.scan_dir_sync(cur_node.path)
+			if entries then
+				self.tree:set_children(cur_node, entries)
+				child = self.tree.by_path[next_path]
+			end
+		end
 		if not child then
 			break
 		end
@@ -1421,6 +1433,14 @@ function M.open(opts)
 			end
 
 			if active_session:has_pending_changes() then
+				if in_other_tab then
+					-- 呼び出し元のタブに留まり、別タブの未保存編集は破棄も移動もしない。
+					vim.notify(
+						"sap.nvim: 別タブの sap に未保存の変更があります。そのタブで :w または u で確定してください",
+						vim.log.levels.WARN
+					)
+					return active_session
+				end
 				vim.notify(
 					"sap.nvim: レイアウト変更前に未保存の変更を :w または u で確定してください",
 					vim.log.levels.WARN
