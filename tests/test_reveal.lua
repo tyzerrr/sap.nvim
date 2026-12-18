@@ -4,6 +4,8 @@ local H = require("tests.helpers")
 
 local sap = require("sap")
 
+local uv = vim.uv or vim.loop
+
 local T = MiniTest.new_set({
 	hooks = {
 		pre_case = function()
@@ -171,6 +173,182 @@ T["reveal: can be disabled via config/opts and works when refocusing open explor
 		pcall(vim.api.nvim_buf_delete, fbuf2, { force = true })
 	end
 	H.rm_rf(dir)
+	if not ok then
+		error(err)
+	end
+end
+
+local function cleanup_case(dirs)
+	sap.close()
+	pcall(vim.cmd, "silent! tabonly!")
+	pcall(vim.cmd, "silent! only!")
+	pcall(vim.cmd, "enew!")
+	for _, b in ipairs(vim.api.nvim_list_bufs()) do
+		if b ~= vim.api.nvim_get_current_buf() then
+			pcall(vim.api.nvim_buf_delete, b, { force = true })
+		end
+	end
+	for _, d in ipairs(dirs) do
+		H.rm_rf(d)
+	end
+end
+
+local function show_scratch_in_current_win()
+	vim.api.nvim_win_set_buf(0, vim.api.nvim_create_buf(false, true))
+end
+
+T["reveal: opening from a nofile window focuses the file shown in the previous window"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, { sub = { ["file.lua"] = "1" }, ["top.lua"] = "t" })
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/sub/file.lua"))
+		vim.cmd("vsplit")
+		show_scratch_in_current_win()
+
+		local s = sap.open({ path = dir, kind = "sidebar" })
+
+		expect.equality(s:node_at_cursor().path, s.root_path .. "/sub/file.lua")
+	end)
+	cleanup_case({ dir })
+	if not ok then
+		error(err)
+	end
+end
+
+T["reveal: opening from a nofile window after another nofile window focuses a file window in the same tab"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, { sub = { ["file.lua"] = "1" }, ["top.lua"] = "t" })
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/sub/file.lua"))
+		-- agent-review のように「ツリー窓 → BASE 窓（どちらも nofile）」と移動した後の状態を再現する。
+		vim.cmd("vsplit")
+		show_scratch_in_current_win()
+		vim.cmd("vsplit")
+		show_scratch_in_current_win()
+
+		local s = sap.open({ path = dir, kind = "sidebar" })
+
+		expect.equality(s:node_at_cursor().path, s.root_path .. "/sub/file.lua")
+	end)
+	cleanup_case({ dir })
+	if not ok then
+		error(err)
+	end
+end
+
+T["reveal: toggle while sap is open in another tab reopens it in the current tab focused on the current file"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, { sub = { ["file.lua"] = "1" }, ["top.lua"] = "t" })
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/top.lua"))
+		sap.open({ path = dir, kind = "sidebar" })
+		vim.cmd("tabnew " .. vim.fn.fnameescape(dir .. "/sub/file.lua"))
+		local tab2 = vim.api.nvim_get_current_tabpage()
+
+		local s = sap.toggle()
+
+		expect.equality(s ~= nil, true)
+		expect.equality(vim.api.nvim_win_get_tabpage(s.win), tab2)
+		expect.equality(s:node_at_cursor().path, s.root_path .. "/sub/file.lua")
+	end)
+	cleanup_case({ dir })
+	if not ok then
+		error(err)
+	end
+end
+
+T["reveal: open while sap is open in another tab stays in the current tab focused on the current file"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, { sub = { ["file.lua"] = "1" }, ["top.lua"] = "t" })
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/top.lua"))
+		sap.open({ path = dir, kind = "sidebar" })
+		vim.cmd("tabnew " .. vim.fn.fnameescape(dir .. "/sub/file.lua"))
+		local tab2 = vim.api.nvim_get_current_tabpage()
+
+		local s = sap.open()
+
+		expect.equality(vim.api.nvim_get_current_tabpage(), tab2)
+		expect.equality(vim.api.nvim_win_get_tabpage(s.win), tab2)
+		expect.equality(s:node_at_cursor().path, s.root_path .. "/sub/file.lua")
+	end)
+	cleanup_case({ dir })
+	if not ok then
+		error(err)
+	end
+end
+
+T["reveal: file inside a symlinked directory pointing outside root focuses the path under the link"] = function()
+	local dir = H.create_tmpdir()
+	local other = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, { ["top.lua"] = "t" })
+		H.populate(other, { lib = { ["ext.lua"] = "e" } })
+		assert(uv.fs_symlink(other .. "/lib", dir .. "/linkdir"))
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/linkdir/ext.lua"))
+
+		local s = sap.open({ path = dir, kind = "sidebar" })
+
+		expect.equality(s:node_at_cursor().path, s.root_path .. "/linkdir/ext.lua")
+	end)
+	cleanup_case({ dir, other })
+	if not ok then
+		error(err)
+	end
+end
+
+T["reveal: symlinked file pointing outside root focuses the link itself"] = function()
+	local dir = H.create_tmpdir()
+	local other = H.create_tmpdir()
+	local ok, err = pcall(function()
+		-- リンクがたまたま先頭行にならないよう、ソート順で前に来るファイルを置く。
+		H.populate(dir, { ["a_first.lua"] = "a" })
+		H.populate(other, { ["ext.lua"] = "e" })
+		assert(uv.fs_symlink(other .. "/ext.lua", dir .. "/extlink.lua"))
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/extlink.lua"))
+
+		local s = sap.open({ path = dir, kind = "sidebar" })
+
+		expect.equality(s:node_at_cursor().path, s.root_path .. "/extlink.lua")
+	end)
+	cleanup_case({ dir, other })
+	if not ok then
+		error(err)
+	end
+end
+
+T["reveal: symlinked file pointing inside root focuses the link rather than its target"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, { src = { ["real.lua"] = "r" } })
+		assert(uv.fs_symlink("src/real.lua", dir .. "/AGENTS_LINK.lua"))
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/AGENTS_LINK.lua"))
+
+		local s = sap.open({ path = dir, kind = "sidebar" })
+
+		expect.equality(s:node_at_cursor().path, s.root_path .. "/AGENTS_LINK.lua")
+	end)
+	cleanup_case({ dir })
+	if not ok then
+		error(err)
+	end
+end
+
+T["reveal: root opened through a symlink still reveals files under a symlinked subdirectory"] = function()
+	local base = H.create_tmpdir()
+	local other = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(base, { real_root = { ["top.lua"] = "t" } })
+		H.populate(other, { lib = { ["ext.lua"] = "e" } })
+		assert(uv.fs_symlink(base .. "/real_root", base .. "/root_link"))
+		assert(uv.fs_symlink(other .. "/lib", base .. "/real_root/linkdir"))
+		vim.cmd("edit " .. vim.fn.fnameescape(base .. "/root_link/linkdir/ext.lua"))
+
+		local s = sap.open({ path = base .. "/root_link", kind = "sidebar" })
+
+		expect.equality(s:node_at_cursor().path, s.root_path .. "/linkdir/ext.lua")
+	end)
+	cleanup_case({ base, other })
 	if not ok then
 		error(err)
 	end
