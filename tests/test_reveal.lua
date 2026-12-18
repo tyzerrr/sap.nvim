@@ -334,6 +334,69 @@ T["reveal: symlinked file pointing inside root focuses the link rather than its 
 	end
 end
 
+T["reveal: symlinked file inside a symlinked directory pointing outside root focuses the file link"] = function()
+	local dir = H.create_tmpdir()
+	local other = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, { ["top.lua"] = "t" })
+		H.populate(other, { lib = { ["a_first.lua"] = "a" }, targets = { ["actual.lua"] = "x" } })
+		assert(uv.fs_symlink(other .. "/lib", dir .. "/linkdir"))
+		assert(uv.fs_symlink(other .. "/targets/actual.lua", other .. "/lib/filelink.lua"))
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/linkdir/filelink.lua"))
+
+		local s = sap.open({ path = dir, kind = "sidebar" })
+
+		expect.equality(s:node_at_cursor().path, s.root_path .. "/linkdir/filelink.lua")
+	end)
+	cleanup_case({ dir, other })
+	if not ok then
+		error(err)
+	end
+end
+
+T["reveal: file created outside nvim in an already loaded directory is still revealed"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, { sub = { ["a.lua"] = "a" } })
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/sub/a.lua"))
+		local s = sap.open({ path = dir, kind = "sidebar" })
+		vim.cmd("wincmd p")
+		-- watcher 無効時（または折り畳み後に監視が外れた時）は、ツリーのキャッシュに新規ファイルが載らない。
+		H.populate(dir, { sub = { ["b.lua"] = "b" } })
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/sub/b.lua"))
+
+		sap.reveal()
+
+		expect.equality(s:node_at_cursor().path, s.root_path .. "/sub/b.lua")
+	end)
+	cleanup_case({ dir })
+	if not ok then
+		error(err)
+	end
+end
+
+T["reveal: toggle while sap has unsaved edits in another tab keeps the current tab and the edits"] = function()
+	local dir = H.create_tmpdir()
+	local ok, err = pcall(function()
+		H.populate(dir, { sub = { ["file.lua"] = "1" }, ["top.lua"] = "t" })
+		vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/top.lua"))
+		local s = sap.open({ path = dir, kind = "sidebar" })
+		vim.api.nvim_buf_set_lines(s.buf, -1, -1, false, { "unsaved_new.lua" })
+		vim.cmd("tabnew " .. vim.fn.fnameescape(dir .. "/sub/file.lua"))
+		local tab2 = vim.api.nvim_get_current_tabpage()
+
+		sap.toggle()
+
+		expect.equality(vim.api.nvim_get_current_tabpage(), tab2)
+		expect.equality(s.closed, false)
+		expect.equality(s:has_pending_changes(), true)
+	end)
+	cleanup_case({ dir })
+	if not ok then
+		error(err)
+	end
+end
+
 T["reveal: root opened through a symlink still reveals files under a symlinked subdirectory"] = function()
 	local base = H.create_tmpdir()
 	local other = H.create_tmpdir()
