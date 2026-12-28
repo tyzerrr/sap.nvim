@@ -33,7 +33,8 @@ local function build_tree_prefix(row, is_expanded)
 	if is_dir then
 		return branch .. (is_expanded and "▾ " or "▸ ")
 	end
-	return branch
+	-- ディレクトリの開閉マーカーと同じ幅を空けないと、子ファイルが親ディレクトリと同じ列に並び階層が読めなくなる。
+	return branch .. "  "
 end
 
 --- Git ステータスコードから表示用ハイライトとバッジ文字を返す。
@@ -179,7 +180,9 @@ function M.apply_decorations(buf, ctx)
 				local prefix = build_tree_prefix(row, is_expanded)
 				virt_chunks[#virt_chunks + 1] = { prefix, "SapTreeGuide" }
 			else
-				virt_chunks[#virt_chunks + 1] = { "+ ", "SapPendingCreate" }
+				-- 保存後の行と列を揃えるため、2階層目以降は枝（`├─ `）の幅だけ右へ寄せる。
+				local branch_pad = indent_len >= cfg.view.indent_width and "   " or ""
+				virt_chunks[#virt_chunks + 1] = { branch_pad .. "+ ", "SapPendingCreate" }
 			end
 
 			local icon, icon_hl = highlights.get_icon(clean_name, is_dir, is_expanded, cfg.view.icons)
