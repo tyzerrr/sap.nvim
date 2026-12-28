@@ -134,6 +134,56 @@ T["scanner: scans real directory sync and async including symlinks"] = function(
 	end
 end
 
+--- 装飾済みバッファから、名前ごとにアイコンの表示列（インデント + 罫線プレフィックスの幅）を集める。
+---@param buf integer
+---@return table<string, integer>
+local function icon_columns(buf)
+	local columns = {}
+	for i, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+		local indent_len, _, _, name = render.parse_line_layout(line)
+		local marks = vim.api.nvim_buf_get_extmarks(buf, render.NS, { i - 1, 0 }, { i - 1, -1 }, { details = true })
+		for _, mark in ipairs(marks) do
+			if mark[4].virt_text_pos == "inline" then
+				columns[name] = indent_len + vim.fn.strdisplaywidth(mark[4].virt_text[1][1])
+			end
+		end
+	end
+	return columns
+end
+
+T["render: indents children below their directory and aligns siblings"] = function()
+	local tree = node_mod.new("/tmp/proj")
+	tree:set_children(tree.root, {
+		{ name = "lua", type = "directory" },
+		{ name = "README.md", type = "file" },
+	})
+	local lua_dir = tree.by_path["/tmp/proj/lua"]
+	lua_dir.expanded = true
+	tree:set_children(lua_dir, {
+		{ name = "sap", type = "directory" },
+		{ name = "init.lua", type = "file" },
+	})
+	local sap_dir = tree.by_path["/tmp/proj/lua/sap"]
+	sap_dir.expanded = true
+	tree:set_children(sap_dir, {
+		{ name = "state.lua", type = "file" },
+	})
+
+	local rows = tree:visible_rows({ show_hidden = false })
+	local buf = vim.api.nvim_create_buf(false, true)
+	render.write_lines(buf, rows, { clear_undo = true })
+	vim.api.nvim_buf_set_lines(buf, -1, -1, false, { "new_root.lua", "  new_child.lua" })
+	render.apply_decorations(buf, { rows = rows })
+
+	local col = icon_columns(buf)
+	expect.equality(col["README.md"], col["lua/"])
+	expect.equality(col["init.lua"], col["sap/"])
+	expect.equality(col["state.lua"], col["sap/"] + 2)
+	expect.equality(col["new_root.lua"], col["lua/"])
+	expect.equality(col["new_child.lua"], col["sap/"])
+	vim.api.nvim_buf_delete(buf, { force = true })
+end
+
 T["render: formats conceal IDs, parses layout, and sets 3-layer highlights"] = function()
 	local tree = node_mod.new("/tmp/proj")
 	tree:set_children(tree.root, {
